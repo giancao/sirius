@@ -110,7 +110,8 @@ struct cufile_options : block_base<cufile_options> {
 
   auto fields()
   {
-    return field_list(removed("n_max_concurrent_scans", "use cufile_n_reactors and max_inflight"),
+    return field_list(removed("n_max_concurrent_scans",
+                              "not configurable; use cufile_n_reactors and cufile.max_inflight"),
                       max_inflight,
                       poll_interval_us,
                       low_service_interval,
