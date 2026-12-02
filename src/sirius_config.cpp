@@ -548,6 +548,16 @@ try {
   named.uring                 = sm.uring_n_reactors.user_defined();
   named.rest                  = sm.rest_n_reactors.user_defined();
 
+  sm_cfg.cufile_n_reactors    = sm.cufile_n_reactors.get();
+  auto& cufile                = sm_cfg.cufile;
+  cufile.max_inflight         = sm.cufile.max_inflight.get();
+  cufile.poll_interval_us     = sm.cufile.poll_interval_us.get();
+  cufile.low_service_interval = sm.cufile.low_service_interval.get();
+  cufile.max_op_bytes         = sm.cufile.max_op_bytes.get().count();
+  cufile.gds_threshold        = sm.cufile.gds_threshold.get().count();
+  cufile.use_odirect          = sm.cufile.use_odirect.get();
+  if (auto mode = sm.cufile.compat_mode.get_if()) cufile.compat_mode = *mode;
+
   auto& uring = sm_cfg.uring;
   if (auto const* scans = sm.uring.n_max_concurrent_scans.get_if()) {
     uring.n_max_concurrent_scans          = *scans;
@@ -1320,13 +1330,13 @@ void sirius_config::enforce_native_backend_for_multi_gpu()
   size_t num_gpus = std::ranges::count_if(_memory_space_configs, [](auto const& space) {
     return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(space);
   });
-  if (num_gpus > 1 && _scan_manager_config.backend != scan_manager::io_backend::native) {
+  if (num_gpus > 1 && _scan_manager_config.backend != cucascade::io::io_backend::native) {
     SIRIUS_LOG_WARN(
       "sirius_config: backend was not 'native' but {} GPUs are configured; "
       "the native backend is required for multi-GPU IO routing. Overriding "
       "backend to 'native'.",
       num_gpus);
-    _scan_manager_config.backend = scan_manager::io_backend::native;
+    _scan_manager_config.backend = cucascade::io::io_backend::native;
   }
 }
 

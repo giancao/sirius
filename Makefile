@@ -46,7 +46,12 @@ SIRIUS_CMAKE_FLAGS ?= -DCMAKE_C_COMPILER_LAUNCHER=sccache \
 	-DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
 	-DCMAKE_LINKER_TYPE=MOLD
 
-$(BUILD_DIR)/%/build.ninja: $(CMAKE_INPUTS)
+KVIKIO_SOURCES := cucascade/kvikio/cpp/CMakeLists.txt
+
+$(KVIKIO_SOURCES):
+	git -C cucascade submodule update --init kvikio
+
+$(BUILD_DIR)/%/build.ninja: $(CMAKE_INPUTS) | $(KVIKIO_SOURCES)
 	$(CMAKE) --preset $* -B "$(BUILD_DIR)/$*" -DSIRIUS_DUCKDB_SOURCE_DIR="$(abspath $(DUCKDB_DIR))" $(SIRIUS_CMAKE_FLAGS)
 
 release: $(BUILD_DIR)/release/build.ninja

@@ -79,6 +79,56 @@ struct uring_options : block_base<uring_options> {
   auto fields() { return field_list(n_max_concurrent_scans, slices_per_pass, range_batch_slices); }
 };
 
+/// Options for the local cuFile reactor.
+struct cufile_options : block_base<cufile_options> {
+  using compat = cucascade::io::cufile::compat;
+  static cucascade::io::cufile::config const& defaults()
+  {
+    return detail::scan_manager_defaults().cufile;
+  }
+  config_option<std::size_t> max_inflight = option<std::size_t>("max_inflight")
+                                              .validate(positive<std::size_t>{})
+                                              .fallback(defaults().max_inflight)
+                                              .build();
+  config_option<std::size_t> poll_interval_us =
+    option<std::size_t>("poll_interval_us").fallback(defaults().poll_interval_us).build();
+  config_option<std::size_t> low_service_interval =
+    option<std::size_t>("low_service_interval").fallback(defaults().low_service_interval).build();
+  config_option<ubytes> max_op_bytes =
+    option<ubytes>("max_op_bytes")
+      .validate(at_least<ubytes>{ubytes(cucascade::io::IO_BLOCK_SIZE)})
+      .fallback(ubytes(defaults().max_op_bytes))
+      .build();
+  config_option<ubytes> gds_threshold =
+    option<ubytes>("gds_threshold").fallback(ubytes(defaults().gds_threshold)).build();
+  config_option<bool> use_odirect =
+    option<bool>("use_odirect").fallback(defaults().use_odirect).build();
+  config_option<compat> compat_mode =
+    option<compat>("compat_mode")
+      .choices({{"auto", compat::automatic}, {"on", compat::on}, {"off", compat::off}})
+      .build();
+
+  auto fields()
+  {
+    return field_list(removed("n_max_concurrent_scans",
+                              "not configurable; use cufile_n_reactors and cufile.max_inflight"),
+                      max_inflight,
+                      poll_interval_us,
+                      low_service_interval,
+                      max_op_bytes,
+                      gds_threshold,
+                      use_odirect,
+                      compat_mode);
+  }
+  void validate(std::string_view path) const
+  {
+    auto const* mode = compat_mode.get_if();
+    if (!use_odirect.get() && mode && *mode == compat::off)
+      throw config_error("'" + join_path(path, use_odirect.key()) +
+                         "': false conflicts with cufile.compat_mode=off");
+  }
+};
+
 /// `sirius.executor.scan_manager.rest.tls`: TLS for object-store connections. Trust settings belong
 /// to the object store configuration, not to this file.
 struct tls_options : block_base<tls_options> {
@@ -725,14 +775,15 @@ struct scan_manager_options : block_base<scan_manager_options> {
       .describe("CPU cores scan manager threads are pinned to")
       .build();
   /// `sirius` is the deprecated spelling of `native`.
-  config_option<scan_manager::io_backend> backend =
-    option<scan_manager::io_backend>("backend")
-      .parser([](std::string_view text, scan_manager::io_backend& out) -> parse_status {
+  config_option<cucascade::io::io_backend> backend =
+    option<cucascade::io::io_backend>("backend")
+      .parser([](std::string_view text, cucascade::io::io_backend& out) -> parse_status {
         if (text == "kvikio") {
           return parse_status::failure(
             "backend: kvikio has been removed; use backend: native instead");
         }
-        return parser<scan_manager::io_backend>{}(text, out);
+        if (scan_manager::parse_backend(text, out)) return {};
+        return parse_status::failure("invalid enum value '" + std::string(text) + "'");
       })
       .fallback(detail::scan_manager_defaults().backend)
       .mark_production()
@@ -772,6 +823,12 @@ struct scan_manager_options : block_base<scan_manager_options> {
       .describe("when the scan readahead issues reads")
       .build();
 
+  config_option<std::size_t> cufile_n_reactors =
+    option<std::size_t>("cufile_n_reactors")
+      .validate(positive<std::size_t>{})
+      .fallback(detail::scan_manager_defaults().cufile_n_reactors)
+      .build();
+  cufile_options cufile;
   uring_options uring;
   rest_options rest;
   cache_options cache;
@@ -788,12 +845,14 @@ struct scan_manager_options : block_base<scan_manager_options> {
       num_threads,
       cpu_affinity,
       backend,
+      cufile_n_reactors,
       uring_n_reactors,
       rest_n_reactors,
       reserve_rest_reactor_cpus,
       httpfs_external_file_cache,
       max_readahead_scans,
       readahead_strategy,
+      sub("cufile", cufile),
       sub("uring", uring),
       sub("rest", rest),
       sub("cache", cache),
