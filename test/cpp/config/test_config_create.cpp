@@ -464,7 +464,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   auto const& sm = c.get_scan_manager_config();
   CHECK(sm.thread_pool.num_threads == 6);
   CHECK(sm.thread_pool.cpu_affinity_list == std::vector<int>{2, 3});
-  CHECK(sm.backend == sirius::scan_manager::io_backend::native);
+  CHECK(sm.backend == cucascade::io::io_backend::native);
   CHECK(sm.uring_n_reactors == 3);
   CHECK(sm.rest_n_reactors == 6);
   CHECK_FALSE(sm.reserve_rest_reactor_cpus);

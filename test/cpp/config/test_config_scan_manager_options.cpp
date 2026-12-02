@@ -75,7 +75,7 @@ TEST_CASE("absent scan manager blocks take today's defaults", "[config][config_s
   REQUIRE(sm.readahead_strategy.is_unset());
   REQUIRE(sm.preparation.max_inflight_metadata_jobs.is_unset());
 
-  REQUIRE(sm.backend.get() == sirius::scan_manager::io_backend::native);
+  REQUIRE(sm.backend.get() == cucascade::io::io_backend::native);
   REQUIRE(sm.reserve_rest_reactor_cpus.get());
   REQUIRE_FALSE(sm.httpfs_external_file_cache.get());
   REQUIRE(sm.uring.slices_per_pass.get() == 4);
@@ -137,7 +137,7 @@ TEST_CASE("scan manager keys read as upstream reads them", "[config][config_scan
 )");
   auto const& sm  = root.executor.scan_manager;
   REQUIRE(sm.num_threads.get() == 12);
-  REQUIRE(sm.backend.get() == sirius::scan_manager::io_backend::native);  // deprecated alias
+  REQUIRE(sm.backend.get() == cucascade::io::io_backend::native);  // deprecated alias
   REQUIRE(sm.max_readahead_scans.get() == 0);
   REQUIRE(sm.readahead_strategy.get() == sirius::scan_manager::prefetch_strategy::opportunistic);
   REQUIRE(sm.uring.n_max_concurrent_scans.user_defined());  // an explicit 0 counts

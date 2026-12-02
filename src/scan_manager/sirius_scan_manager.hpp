@@ -1274,7 +1274,8 @@ class sirius_scan_manager {
   /// or when the engine serving it cannot list. The result shares ownership of
   /// the context for the full LIST so credential rotation cannot retire it while
   /// a request is in flight.
-  std::shared_ptr<cucascade::io::object_listing> object_listing_for(std::string_view path, s3_config_snapshot const* planned = nullptr);
+  std::shared_ptr<cucascade::io::object_listing> object_listing_for(
+    std::string_view path, s3_config_snapshot const* planned = nullptr);
 
   exec::query_lifecycle_registry& _query_lifecycle;
   scan_manager_config _config;

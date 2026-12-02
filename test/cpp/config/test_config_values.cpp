@@ -291,10 +291,10 @@ TEST_CASE("enums with converters use string_to_enum and enum_to_string", "[confi
   REQUIRE(parse_error<test_speed>("sluggish") == "invalid enum value 'sluggish'");
   require_round_trip(test_speed::slow);
 
-  // A Sirius enum, including its deprecated alias.
-  using sirius::scan_manager::io_backend;
+  // A cuCascade backend enum used by the scan manager.
+  using cucascade::io::io_backend;
   REQUIRE(parse_ok<io_backend>("native") == io_backend::native);
-  REQUIRE(parse_ok<io_backend>("sirius") == io_backend::native);
+  REQUIRE(parse_ok<io_backend>("cufile") == io_backend::cufile);
   REQUIRE(formatter<io_backend>{}(io_backend::native) == "native");
 }
 

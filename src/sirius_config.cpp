@@ -548,6 +548,16 @@ try {
   named.uring                 = sm.uring_n_reactors.user_defined();
   named.rest                  = sm.rest_n_reactors.user_defined();
 
+  sm_cfg.cufile_n_reactors    = sm.cufile_n_reactors.get();
+  auto& cufile                = sm_cfg.cufile;
+  cufile.max_inflight         = sm.cufile.max_inflight.get();
+  cufile.poll_interval_us     = sm.cufile.poll_interval_us.get();
+  cufile.low_service_interval = sm.cufile.low_service_interval.get();
+  cufile.max_op_bytes         = sm.cufile.max_op_bytes.get().count();
+  cufile.gds_threshold        = sm.cufile.gds_threshold.get().count();
+  cufile.use_odirect          = sm.cufile.use_odirect.get();
+  if (auto mode = sm.cufile.compat_mode.get_if()) cufile.compat_mode = *mode;
+
   auto& uring = sm_cfg.uring;
   if (auto const* scans = sm.uring.n_max_concurrent_scans.get_if()) {
     uring.n_max_concurrent_scans          = *scans;
