@@ -1848,6 +1848,41 @@ TEST_CASE("sirius_config reads uring.range_batch_slices", "[scan_manager][config
                      "nonnegative integer, got '-1'");
 }
 
+TEST_CASE("sirius_config reads uring.provider and enables portable host memory for kvikio",
+          "[scan_manager][config][uring]")
+{
+  auto const native_cfg = load_scan_manager("sirius_uring_provider_native.yaml",
+                                            uring_yaml("        provider: native\n"));
+  CHECK(native_cfg.local_read_provider == cucascade::io::local_read_provider_type::native);
+  CHECK(native_cfg.to_io_config().local_read_provider ==
+        cucascade::io::local_read_provider_type::native);
+
+  scoped_yaml kvikio_yaml("sirius_uring_provider_kvikio.yaml",
+                          uring_yaml("        provider: kvikio\n"));
+  cucascade::memory::system_topology_info topology{};
+  topology.num_gpus       = 1;
+  topology.num_numa_nodes = 1;
+  topology.gpus           = {{.id = 0, .numa_node = 0}};
+  topology.numa_nodes     = {{.id = 0, .memory_capacity = 1ULL << 30, .has_cpus = true}};
+  auto const resolved =
+    sirius::parsed_sirius_config::from_file(kvikio_yaml.path()).resolve(topology);
+  auto const& sm = resolved.get_scan_manager_config();
+  CHECK(sm.local_read_provider == cucascade::io::local_read_provider_type::kvikio);
+  CHECK(sm.to_io_config().local_read_provider == cucascade::io::local_read_provider_type::kvikio);
+  bool saw_host = false;
+  for (auto const& space : resolved.get_memory_space_configs()) {
+    if (auto const* host = std::get_if<cucascade::memory::host_memory_space_config>(&space)) {
+      saw_host = true;
+      CHECK(host->make_portable);
+    }
+  }
+  CHECK(saw_host);
+
+  require_load_error("sirius_uring_provider_invalid.yaml",
+                     uring_yaml("        provider: unknown\n"),
+                     "'sirius.executor.scan_manager.uring.provider'");
+}
+
 TEST_CASE("sirius_config rejects the removed uring.prefetch_reactors key",
           "[scan_manager][config][uring]")
 {

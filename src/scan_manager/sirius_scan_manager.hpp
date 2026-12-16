@@ -50,6 +50,7 @@
 #include <cucascade/cudf/datasource.hpp>
 #include <cucascade/cudf/host_data_representation.hpp>
 #include <cucascade/io/datasource_factory.hpp>
+#include <cucascade/io/io_attribution.hpp>
 #include <cucascade/io/rest/s3/list_parser.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <duckdb/common/column_index.hpp>
@@ -701,6 +702,11 @@ class sirius_scan_manager {
 
   /// \brief Stop the worker thread pool and the driver. Idempotent.
   void stop();
+
+  /// \brief Return the attribution role and current cumulative counters of the default local ioctx.
+  [[nodiscard]] std::pair<cucascade::io::io_attribution_role,
+                          cucascade::io::io_attribution_snapshot>
+  default_io_attribution() const noexcept;
 
   /// \brief Pin (or extend) the GPU-tier entry for a table.
   ///

@@ -1513,12 +1513,20 @@ sirius_scan_manager::sirius_scan_manager(
   switch (_config.backend) {
     case scan_manager::io_backend::native:
       _io_ctx = make_default_ioctx(cucascade::io::io_context_type::uring);
-      SIRIUS_LOG_DEBUG(
-        "[sirius_scan_manager] default io context: uring read reactors={} (over all GPUs, plus "
-        "a write reactor per GPU) slices_per_pass={} range_batch_slices={}",
-        _config.uring_n_reactors,
-        _config.uring.slices_per_pass,
-        _config.uring.range_batch_slices);
+      if (_config.local_read_provider == cucascade::io::local_read_provider_type::kvikio) {
+        SIRIUS_LOG_INFO(
+          "[sirius_scan_manager] default io context: uring provider=kvikio read_reactors={} "
+          "host_staging_bytes={}",
+          _config.uring_n_reactors,
+          _io_ctx->host_staging_bytes());
+      } else {
+        SIRIUS_LOG_INFO(
+          "[sirius_scan_manager] default io context: uring provider=native read_reactors={} "
+          "slices_per_pass={} range_batch_slices={}",
+          _config.uring_n_reactors,
+          _config.uring.slices_per_pass,
+          _config.uring.range_batch_slices);
+      }
       break;
     case scan_manager::io_backend::cufile:
       _io_ctx = make_default_ioctx(cucascade::io::io_context_type::cufile);
@@ -1559,6 +1567,15 @@ sirius_scan_manager::sirius_scan_manager(
   }
 }
 
+std::pair<cucascade::io::io_attribution_role, cucascade::io::io_attribution_snapshot>
+sirius_scan_manager::default_io_attribution() const noexcept
+{
+  if (!_io_ctx) {
+    return {cucascade::io::io_attribution_role::none, cucascade::io::io_attribution_snapshot{}};
+  }
+  return {_io_ctx->attribution_role(), _io_ctx->attribution_snapshot()};
+}
+
 sirius_scan_manager::~sirius_scan_manager()
 {
   // A file handle DuckDB still holds may ask for a sweep at any time: from here on it gets none.
@@ -1578,6 +1595,33 @@ sirius_scan_manager::~sirius_scan_manager()
   // in-flight IO before the pool is destroyed, so callbacks release their
   // chunks safely.
   if (_io_ctx) { _io_ctx->shutdown_cache(); }
+  // Log session-total attribution after draining in-flight I/O, then flush the sink so
+  // callers reading the log immediately after connection close see the final records.
+  if (_io_ctx) {
+    try {
+      auto const role = _io_ctx->attribution_role();
+      auto const snap = _io_ctx->attribution_snapshot();
+      SIRIUS_LOG_INFO(
+        "[io_attribution] session_total role={} scan_backend_bytes={} demand_host_bytes={} "
+        "prefetch_bytes={} demand_device_bytes={} dual_target_bytes={} cache_hit_bytes={} "
+        "host_read_io_calls={} dual_target_merged_slices={} dual_target_strict_subrange_slices={} "
+        "error_count={}",
+        cucascade::io::to_string(role),
+        snap.scan_backend_bytes(),
+        snap.demand_host_bytes,
+        snap.prefetch_bytes,
+        snap.demand_device_bytes,
+        snap.dual_target_bytes,
+        snap.cache_hit_bytes,
+        snap.host_read_io_calls,
+        snap.dual_target_merged_slices,
+        snap.dual_target_strict_subrange_slices,
+        snap.error_count);
+      sirius::log::get_sink()->flush();
+    } catch (...) {
+      // Diagnostics must not prevent shutdown during exception unwinding.
+    }
+  }
   // Same drain for any path-routed ioctxs; their reactors stop when the
   // shared_ptrs in _routed_io_ctxs are released (member destruction below).
   std::lock_guard lk{_routed_io_ctxs_mtx};

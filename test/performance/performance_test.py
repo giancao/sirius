@@ -155,6 +155,7 @@ DEFAULT_PROFILE = {
 }
 
 CACHE_CONFIG_PATH = ("sirius", "executor", "scan_manager", "cache")
+URING_CONFIG_PATH = ("sirius", "executor", "scan_manager", "uring")
 
 # --pin parquet pins undecoded column chunks into the pinned file cache, so it
 # needs a cache that keeps them: 'cucs' to have one at all, 'lru' because
@@ -676,10 +677,10 @@ def cache_overrides_for(profile_name, pin):
     return overrides
 
 
-def derive_profile_config(overrides, config_path, benchmark_dir):
+def derive_profile_config(overrides, config_path, benchmark_dir, uring_overrides=None):
     """Write the config this run will actually use and return its path.
 
-    The user's file is the base and only the profile's cache settings are
+    The user's file is the base and only the profile's cache / uring settings are
     planted over it, so everything else survives untouched. Written beside the
     results as `effective_config.yml`; the original stays as `config.yml`.
     """
@@ -687,12 +688,16 @@ def derive_profile_config(overrides, config_path, benchmark_dir):
     if not isinstance(doc, dict):
         doc = {}
 
-    _plant(doc, CACHE_CONFIG_PATH, overrides)
+    if overrides:
+        _plant(doc, CACHE_CONFIG_PATH, overrides)
+    if uring_overrides:
+        _plant(doc, URING_CONFIG_PATH, uring_overrides)
 
     effective_path = os.path.join(benchmark_dir, "effective_config.yml")
     _dump_yaml(doc, effective_path)
-    settings = " ".join(f"cache.{k}={v}" for k, v in overrides.items())
-    log(f"  {settings} -> {effective_path}")
+    parts = [f"cache.{k}={v}" for k, v in (overrides or {}).items()]
+    parts.extend(f"uring.{k}={v}" for k, v in (uring_overrides or {}).items())
+    log(f"  {' '.join(parts)} -> {effective_path}")
     return effective_path
 
 
@@ -730,6 +735,10 @@ def drop_os_cache(source, data_source="parquet", workload=None):
         except OSError as e:
             log(f"WARNING: fadvise({path}): {e}")
     log(f"posix_fadvise(DONTNEED) applied to {evicted} file(s)")
+    if files and evicted == 0:
+        raise RuntimeError(
+            f"drop_os_cache failed to evict any of {len(files)} local input file(s)"
+        )
 
 
 def _resolve_parquet_files(parquet_dir, table, s3_input=None):
@@ -2065,7 +2074,237 @@ def split_sirius_log(log_dir, benchmark_dir, queries, iterations, query_texts):
     log(f"Per-query Sirius logs written under {os.path.join(benchmark_dir, 'sirius')}/")
 
 
-def validate(sirius_dir, duckdb_dir, queries, workload=None):
+_ATTR_LINE_RE = re.compile(r"\[io_attribution\]\s+(query_delta|session_total)\s+(.*)")
+
+
+def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=None):
+    """Verify truthful GPU execution (zero silent CPU fallback) and R12 I/O attribution."""
+    log_files = sorted(glob.glob(os.path.join(log_dir, "sirius*.log")))
+    if not log_files:
+        log("WARNING: no sirius*.log found for GPU/attribution audit")
+        return None
+    gpu_completed = 0
+    cpu_fallbacks = 0
+    query_deltas = []
+    session_totals = []
+    conservation_errors = []
+    role_mismatches = []
+    expected_role = (
+        f"scan_{expected_provider}" if expected_provider is not None else None
+    )
+
+    for log_path in log_files:
+        with open(log_path, errors="replace") as f:
+            for line in f:
+                if "Transparent GPU execution: query completed" in line:
+                    gpu_completed += 1
+                if (
+                    "falling back to DuckDB CPU" in line
+                    or "CPU fallback query completed" in line
+                ):
+                    cpu_fallbacks += 1
+                m = _ATTR_LINE_RE.search(line)
+                if not m:
+                    continue
+                kind = m.group(1)
+                kv = {}
+                for tok in m.group(2).split():
+                    if "=" in tok:
+                        k, v = tok.split("=", 1)
+                        kv[k] = v if k == "role" else int(v)
+                lhs = kv.get("scan_backend_bytes", -1)
+                rhs = (
+                    kv.get("demand_host_bytes", 0)
+                    + kv.get("prefetch_bytes", 0)
+                    + kv.get("demand_device_bytes", 0)
+                    + kv.get("dual_target_bytes", 0)
+                )
+                if lhs != rhs:
+                    conservation_errors.append((kind, lhs, rhs))
+                if expected_role and kv.get("role") not in (expected_role, None):
+                    role_mismatches.append((kind, kv.get("role"), expected_role))
+                if kind == "query_delta":
+                    query_deltas.append(kv)
+                else:
+                    session_totals.append(kv)
+
+    summary = {
+        "expected_runs": expected_runs,
+        "gpu_completed": gpu_completed,
+        "cpu_fallbacks": cpu_fallbacks,
+        "expected_provider": expected_provider,
+        "query_delta_count": len(query_deltas),
+        "sum_query_delta_backend_bytes": sum(
+            d.get("scan_backend_bytes", 0) for d in query_deltas
+        ),
+        "sum_query_delta_demand_host_bytes": sum(
+            d.get("demand_host_bytes", 0) for d in query_deltas
+        ),
+        "sum_query_delta_prefetch_bytes": sum(
+            d.get("prefetch_bytes", 0) for d in query_deltas
+        ),
+        "sum_query_delta_demand_device_bytes": sum(
+            d.get("demand_device_bytes", 0) for d in query_deltas
+        ),
+        "sum_query_delta_dual_target_bytes": sum(
+            d.get("dual_target_bytes", 0) for d in query_deltas
+        ),
+        "sum_query_delta_cache_hit_bytes": sum(
+            d.get("cache_hit_bytes", 0) for d in query_deltas
+        ),
+        "sum_query_delta_host_read_io_calls": sum(
+            d.get("host_read_io_calls", 0) for d in query_deltas
+        ),
+        "sum_query_delta_dual_target_merged_slices": sum(
+            d.get("dual_target_merged_slices", 0) for d in query_deltas
+        ),
+        "sum_query_delta_dual_target_strict_subrange_slices": sum(
+            d.get("dual_target_strict_subrange_slices", 0) for d in query_deltas
+        ),
+        "session_totals": session_totals,
+        "conservation_errors": conservation_errors,
+        "role_mismatches": role_mismatches,
+    }
+    audit_path = os.path.join(benchmark_dir, "io_attribution_audit.json")
+    with open(audit_path, "w") as out:
+        json.dump(summary, out, indent=2)
+    log(
+        f"Sirius audit: gpu_completed={gpu_completed}/{expected_runs} "
+        f"cpu_fallbacks={cpu_fallbacks} "
+        f"backend_bytes={summary['sum_query_delta_backend_bytes']} "
+        f"(host={summary['sum_query_delta_demand_host_bytes']}, "
+        f"prefetch={summary['sum_query_delta_prefetch_bytes']}, "
+        f"device={summary['sum_query_delta_demand_device_bytes']}, "
+        f"dual={summary['sum_query_delta_dual_target_bytes']}) "
+        f"cache_hit_bytes={summary['sum_query_delta_cache_hit_bytes']} -> {audit_path}"
+    )
+    problems = []
+    if cpu_fallbacks > 0:
+        problems.append(f"detected {cpu_fallbacks} silent CPU fallback(s) in GPU run")
+    if gpu_completed < expected_runs:
+        problems.append(
+            f"expected at least {expected_runs} GPU query completions, saw {gpu_completed}"
+        )
+    if conservation_errors:
+        problems.append(f"I/O attribution conservation errors: {conservation_errors}")
+    if role_mismatches:
+        problems.append(f"I/O attribution role mismatches: {role_mismatches}")
+    if problems:
+        raise SystemExit(
+            "Sirius GPU/attribution audit failed:\n  - " + "\n  - ".join(problems)
+        )
+    return summary
+
+
+_TPCH_ORDER_KEYS = {
+    "q1": ((0, False), (1, False)),
+    "q2": ((0, True), (2, False), (1, False), (3, False)),
+    "q3": ((1, True), (2, False)),
+    "q4": ((0, False),),
+    "q5": ((1, True),),
+    "q7": ((0, False), (1, False), (2, False)),
+    "q8": ((0, False),),
+    "q9": ((0, False), (1, True)),
+    "q10": ((2, True),),
+    "q11": ((1, True),),
+    "q12": ((0, False),),
+    "q13": ((1, True), (0, True)),
+    "q15": ((0, False),),
+    "q16": ((3, True), (0, False), (1, False), (2, False)),
+    "q18": ((4, True), (3, False)),
+    "q20": ((0, False),),
+    "q21": ((1, True), (0, False)),
+    "q22": ((0, False),),
+}
+
+
+def _order_key_values_equal(a, b, abs_tol):
+    if isinstance(a, float) and isinstance(b, float):
+        return math.isclose(a, b, rel_tol=0.0, abs_tol=abs_tol)
+    return a == b
+
+
+def _order_keys_equal(row_a, row_b, order_keys, abs_tol):
+    return all(
+        _order_key_values_equal(row_a[col], row_b[col], abs_tol)
+        for col, _ in order_keys
+    )
+
+
+def _is_order_key_monotonic(prev_row, cur_row, order_keys, abs_tol):
+    for col, desc in order_keys:
+        a, b = prev_row[col], cur_row[col]
+        if _order_key_values_equal(a, b, abs_tol):
+            continue
+        if a is None or b is None:
+            return False
+        return (a > b) if desc else (a < b)
+    return True
+
+
+def _validate_ordered_rows(duck_rows, sir_rows, order_keys, abs_tol):
+    """Validate ORDER BY rows: enforce monotonic sort keys while allowing permutations within equal-key tie groups."""
+    for i in range(1, len(sir_rows)):
+        if not _is_order_key_monotonic(
+            sir_rows[i - 1], sir_rows[i], order_keys, abs_tol
+        ):
+            return (i, duck_rows[i], sir_rows[i])
+    n = len(duck_rows)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and _order_keys_equal(
+            duck_rows[i], duck_rows[j], order_keys, abs_tol
+        ):
+            j += 1
+        if j - i == 1:
+            if not _rows_match(duck_rows[i], sir_rows[i], abs_tol):
+                return (i, duck_rows[i], sir_rows[i])
+        else:
+            for k in range(i, j):
+                if not _order_keys_equal(
+                    duck_rows[i], sir_rows[k], order_keys, abs_tol
+                ):
+                    return (k, duck_rows[k], sir_rows[k])
+            duck_group = sorted(duck_rows[i:j], key=lambda x: str(x))
+            sir_group = sorted(sir_rows[i:j], key=lambda x: str(x))
+            for offset, (d, s) in enumerate(zip(duck_group, sir_group)):
+                if not _rows_match(d, s, abs_tol):
+                    return (i + offset, d, s)
+        i = j
+    return None
+
+
+def _has_top_level_order_by(sql):
+    """Return True if SQL has a top-level ORDER BY clause outside parentheses."""
+    if not sql:
+        return False
+    depth = 0
+    in_single = False
+    top_chars = []
+    for ch in sql:
+        if ch == "'" and not in_single:
+            in_single = True
+            top_chars.append(" ")
+        elif ch == "'" and in_single:
+            in_single = False
+            top_chars.append(" ")
+        elif in_single:
+            top_chars.append(" ")
+        elif ch == "(":
+            depth += 1
+            top_chars.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            top_chars.append(" ")
+        elif depth == 0:
+            top_chars.append(ch)
+        else:
+            top_chars.append(" ")
+    return bool(re.search(r"\border\s+by\b", "".join(top_chars), re.IGNORECASE))
+
+
+def validate(sirius_dir, duckdb_dir, queries, workload=None, query_texts=None):
     """Compare saved Sirius vs DuckDB result.txt files under two independent directories.
 
     Each is a directory of q<N>/result.txt files — sirius_dir and duckdb_dir
@@ -2147,23 +2386,41 @@ def validate(sirius_dir, duckdb_dir, queries, workload=None):
             print(f"❌ {qname}: {detail}")
             results[qnum] = {"status": "validation", "detail": detail}
             continue
-        duck_sorted = sorted(duck_rows, key=lambda x: str(x))
-        sir_sorted = sorted(sir_rows, key=lambda x: str(x))
-        mismatch = None
-        for i, (d, s) in enumerate(zip(duck_sorted, sir_sorted)):
-            if not _rows_match(d, s, VALIDATION_ABS_TOL):
-                mismatch = (i, d, s)
-                break
+        ordered = query_texts is not None and _has_top_level_order_by(
+            query_texts.get(qname, "")
+        )
+        order_keys = (
+            _TPCH_ORDER_KEYS.get(qname) if (ordered and workload is None) else None
+        )
+        if order_keys is not None:
+            mismatch = _validate_ordered_rows(
+                duck_rows, sir_rows, order_keys, VALIDATION_ABS_TOL
+            )
+        else:
+            if ordered:
+                # Non-TPC-H ORDER BY queries preserve emitted row order directly.
+                duck_cmp = duck_rows
+                sir_cmp = sir_rows
+            else:
+                duck_cmp = sorted(duck_rows, key=lambda x: str(x))
+                sir_cmp = sorted(sir_rows, key=lambda x: str(x))
+            mismatch = None
+            for i, (d, s) in enumerate(zip(duck_cmp, sir_cmp)):
+                if not _rows_match(d, s, VALIDATION_ABS_TOL):
+                    mismatch = (i, d, s)
+                    break
         if mismatch is None:
+            mode_note = "order-preserving" if ordered else "unordered"
             print(
-                f"✓ {qname}: within tolerance "
-                f"(abs_tol={VALIDATION_ABS_TOL}, {len(duck_rows)} rows)"
+                f"✓ {qname}: within tolerance ({mode_note}, "
+                f"abs_tol={VALIDATION_ABS_TOL}, {len(duck_rows)} rows)"
             )
             results[qnum] = {"status": "success", "detail": None}
         else:
             i, d, s = mismatch
-            detail = f"row {i} mismatch: duckdb={d} sirius={s}"
-            print(f"❌ {qname}: row {i} mismatch")
+            order_note = " (ORDER BY order check)" if ordered else ""
+            detail = f"row {i} mismatch{order_note}: duckdb={d} sirius={s}"
+            print(f"❌ {qname}: row {i} mismatch{order_note}")
             print(f"   duckdb: {d}")
             print(f"   sirius: {s}")
             results[qnum] = {"status": "validation", "detail": detail}
@@ -2386,6 +2643,12 @@ def parse_args():
         type=str,
         default=os.environ.get("SIRIUS_CONFIG_FILE", ""),
         help="Path to Sirius config YAML (default: $SIRIUS_CONFIG_FILE)",
+    )
+    p.add_argument(
+        "--uring-provider",
+        choices=("native", "kvikio"),
+        default=None,
+        help="Override sirius.executor.scan_manager.uring.provider in the effective YAML",
     )
     p.add_argument(
         "--pin",
@@ -2772,7 +3035,10 @@ def _main(args, workload=None):
         )
 
     # Set before any connection opens: Sirius reads SIRIUS_CONFIG_FILE at LOAD.
-    if not cache_overrides:
+    uring_overrides = (
+        {"provider": args.uring_provider} if args.uring_provider is not None else {}
+    )
+    if not cache_overrides and not uring_overrides:
         if config_path:
             os.environ["SIRIUS_CONFIG_FILE"] = config_path
         else:
@@ -2782,7 +3048,12 @@ def _main(args, workload=None):
             )
     else:
         log("Deriving effective Sirius config")
-        config_path = derive_profile_config(cache_overrides, config_path, benchmark_dir)
+        config_path = derive_profile_config(
+            cache_overrides,
+            config_path,
+            benchmark_dir,
+            uring_overrides=uring_overrides,
+        )
         os.environ["SIRIUS_CONFIG_FILE"] = config_path
 
     log(f"Source:        {source}")
@@ -2907,6 +3178,13 @@ def _main(args, workload=None):
         split_sirius_log(
             log_dir, benchmark_dir, queries, args.iterations, logged_queries
         )
+        if not args.keep_going:
+            audit_sirius_logs(
+                log_dir,
+                benchmark_dir,
+                expected_runs=len(queries) * args.iterations,
+                expected_provider=args.uring_provider,
+            )
 
     if do_validate:
         log("Starting validation")
@@ -2929,6 +3207,7 @@ def _main(args, workload=None):
                 os.path.join(benchmark_dir, "sirius"),
                 duckdb_dir_for_validation,
                 queries,
+                query_texts=query_texts,
                 **({"workload": workload} if workload else {}),
             )
         validation_csv = os.path.join(benchmark_dir, "validation.csv")
@@ -2951,11 +3230,7 @@ def _main(args, workload=None):
             f"{failures} query run(s) failed under --keep-going; see error.txt "
             f"under {benchmark_dir}"
         )
-    if (
-        do_validate
-        and workload is not None
-        and any(r["status"] != "success" for r in results.values())
-    ):
+    if do_validate and any(r["status"] != "success" for r in results.values()):
         raise SystemExit(
             f"{args.benchmark} validation failed; inspect {validation_csv}"
         )

@@ -53,6 +53,14 @@ inline between<std::chrono::seconds> keepalive_seconds()
 
 /// `sirius.executor.scan_manager.uring`: the local-disk IO reactors.
 struct uring_options : block_base<uring_options> {
+  /// Local read provider under `backend: native` (native cuCascade uring or KvikIO).
+  config_option<cucascade::io::local_read_provider_type> provider =
+    option<cucascade::io::local_read_provider_type>("provider")
+      .choices({{"native", cucascade::io::local_read_provider_type::native},
+                {"kvikio", cucascade::io::local_read_provider_type::kvikio}})
+      .fallback(detail::scan_manager_defaults().local_read_provider)
+      .describe("local read provider for the uring backend (native or kvikio)")
+      .build();
   /// Unset: one scan per pipeline thread, derived when the configuration is resolved; an explicit
   /// 0 keeps local readahead off.
   config_option<std::size_t> n_max_concurrent_scans =
@@ -78,7 +86,10 @@ struct uring_options : block_base<uring_options> {
       .describe("most slices per queue entry of a multi-range read")
       .build();
 
-  auto fields() { return field_list(n_max_concurrent_scans, slices_per_pass, range_batch_slices); }
+  auto fields()
+  {
+    return field_list(provider, n_max_concurrent_scans, slices_per_pass, range_batch_slices);
+  }
 };
 
 /// `sirius.executor.scan_manager.cufile`: the cuFile lanes local reads go through with

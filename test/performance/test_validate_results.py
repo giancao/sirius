@@ -44,6 +44,57 @@ class ValidateTests(unittest.TestCase):
             self.assertEqual(results[2]["status"], "error")
             self.assertIn("duckdb", results[2]["detail"])
 
+    def test_tpch_order_by_allows_tie_group_permutations_and_rejects_out_of_order(self):
+        q11_sql = {"q11": "select ps_partkey, value from t order by value desc"}
+        with tempfile.TemporaryDirectory() as root:
+            _write(
+                root,
+                "duckdb",
+                "q11",
+                "result.txt",
+                "(10, Decimal('200.00'))\n"
+                "(5350537, Decimal('100.00'))\n"
+                "(682601, Decimal('100.00'))\n"
+                "(99, Decimal('50.00'))\n",
+            )
+            _write(
+                root,
+                "sirius",
+                "q11",
+                "result.txt",
+                "(10, Decimal('200.00'))\n"
+                "(682601, Decimal('100.00'))\n"
+                "(5350537, Decimal('100.00'))\n"
+                "(99, Decimal('50.00'))\n",
+            )
+            with redirect_stdout(StringIO()):
+                results = benchmark.validate(
+                    str(Path(root) / "sirius"),
+                    str(Path(root) / "duckdb"),
+                    [11],
+                    query_texts=q11_sql,
+                )
+            self.assertEqual(results[11]["status"], "success")
+
+            _write(
+                root,
+                "sirius",
+                "q11",
+                "result.txt",
+                "(99, Decimal('50.00'))\n"
+                "(10, Decimal('200.00'))\n"
+                "(682601, Decimal('100.00'))\n"
+                "(5350537, Decimal('100.00'))\n",
+            )
+            with redirect_stdout(StringIO()):
+                results = benchmark.validate(
+                    str(Path(root) / "sirius"),
+                    str(Path(root) / "duckdb"),
+                    [11],
+                    query_texts=q11_sql,
+                )
+            self.assertEqual(results[11]["status"], "validation")
+
 
 if __name__ == "__main__":
     unittest.main()

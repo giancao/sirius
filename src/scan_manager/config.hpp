@@ -323,6 +323,11 @@ struct scan_manager_config {
   /// the backend's own budget is used instead.
   std::size_t pipeline_width{0};
 
+  /// Local (uring) read provider: cuCascade's native uring_ioctx or KvikIO-backed
+  /// kvikio_local_ioctx (read-only scan path; DISK spill always stays on native uring_ioctx).
+  cucascade::io::local_read_provider_type local_read_provider{
+    cucascade::io::local_read_provider_type::native};
+
   /// Local (uring) reactor configuration. @c use_odirect is derived from
   /// @ref cache; physical operation size is selected by the worker.  Defaults
   /// to @ref default_uring_config (budget 0 until @c sirius_config derives it).
@@ -375,8 +380,9 @@ struct scan_manager_config {
       case io_backend::native: out.backend = cucascade::io::io_backend::native; break;
       case io_backend::cufile: out.backend = cucascade::io::io_backend::cufile; break;
     }
-    out.uring_n_reactors = uring_n_reactors;
-    out.rest_n_reactors  = rest_n_reactors;
+    out.local_read_provider = local_read_provider;
+    out.uring_n_reactors    = uring_n_reactors;
+    out.rest_n_reactors     = rest_n_reactors;
 #ifdef CUCASCADE_HAS_CUFILE
     out.cufile = cufile;
 #endif

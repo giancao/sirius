@@ -62,7 +62,7 @@ if(SIRIUS_CUCO_SOURCE_DIR)
     "${SIRIUS_CUCO_SOURCE_DIR}/LICENSE")
 endif()
 
-sirius_git_revision(cucascade_revision "${PROJECT_SOURCE_DIR}/cucascade")
+sirius_git_revision(cucascade_revision "${SIRIUS_CUCASCADE_SOURCE_DIR}")
 sirius_third_party_component(
   "${SIRIUS_THIRD_PARTY_BINARY_DIR}/cucascade"
   NAME
@@ -74,7 +74,7 @@ sirius_third_party_component(
   HOMEPAGE
   "https://github.com/NVIDIA/cuCascade"
   FILES
-  "${PROJECT_SOURCE_DIR}/cucascade/LICENSE.md")
+  "${SIRIUS_CUCASCADE_SOURCE_DIR}/LICENSE.md")
 sirius_third_party_component(
   "${SIRIUS_THIRD_PARTY_BINARY_DIR}/boost-beast"
   NAME

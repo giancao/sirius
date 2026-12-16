@@ -110,6 +110,9 @@ if(VCPKG_BUILD)
   set(ENV{PKG_CONFIG_PATH} "${_sirius_pkg_config_path}")
 endif()
 
+set(SIRIUS_CUCASCADE_SOURCE_DIR
+    "${CMAKE_CURRENT_SOURCE_DIR}/cucascade"
+    CACHE PATH "Path to cuCascade source tree")
 # Scope dependency options without changing the caller's cache.
 block()
 set(CUCASCADE_BUILD_TESTS OFF)
@@ -126,7 +129,8 @@ set(CUCASCADE_BUILD_IO ON)
 set(CUCASCADE_USE_ABSEIL_INVOCABLE ON)
 set(CUCASCADE_MOODYCAMEL_TARGET duckdb::moodycamel)
 set(CUCASCADE_MOODYCAMEL_NAMESPACE duckdb_moodycamel)
-add_subdirectory(cucascade "${CMAKE_BINARY_DIR}/cucascade" EXCLUDE_FROM_ALL)
+add_subdirectory("${SIRIUS_CUCASCADE_SOURCE_DIR}"
+                 "${CMAKE_BINARY_DIR}/cucascade" EXCLUDE_FROM_ALL)
 endblock()
 # cuCascade has no C++ modules; scanning breaks older compiler caches.
 # cucascade_io_objects exists only when CUCASCADE_BUILD_IO is ON.

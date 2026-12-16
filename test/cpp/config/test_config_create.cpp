@@ -156,7 +156,7 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "sm.worker_startup", sm.worker_startup_cpus)("sm.readahead", sm.max_readahead_scans)(
     "sm.strategy", sm.readahead_strategy)("sm.width", sm.pipeline_width);
   auto const& u = sm.uring;
-  d("uring.scans", u.n_max_concurrent_scans);
+  d("uring.provider", sm.local_read_provider)("uring.scans", u.n_max_concurrent_scans);
   if (!in_effect) { d("uring.explicit", u.n_max_concurrent_scans_explicit); }
   d("uring.odirect", u.use_odirect)("uring.slices", u.slices_per_pass)(
     "uring.batch", u.range_batch_slices)("uring.service", u.low_service_interval);
@@ -476,6 +476,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(sm.readahead_strategy == sirius::scan_manager::prefetch_strategy::opportunistic);
   CHECK(sm.cufile_bulk_read == sirius::scan_manager::cufile_bulk_read_mode::off);
 
+  CHECK(sm.local_read_provider == cucascade::io::local_read_provider_type::kvikio);
   CHECK(sm.uring.n_max_concurrent_scans == 7);
   CHECK(sm.uring.n_max_concurrent_scans_explicit);
   CHECK(sm.uring.slices_per_pass == 8);

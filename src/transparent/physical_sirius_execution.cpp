@@ -462,9 +462,51 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         }
       }
 
+      // Capture non-overlapping I/O attribution baseline before GPU query execution (R12).
+      auto const attr_before = state.sirius_context
+                                 ? state.sirius_context->get_scan_manager().default_io_attribution()
+                                 : std::pair{cucascade::io::io_attribution_role::none,
+                                             cucascade::io::io_attribution_snapshot{}};
+
       // Execute via the standard sirius_interface path.
       result = state.iface->sirius_execute_query(
         context.client, "transparent_execution", std::move(gpu_prepared), window->query_id());
+
+      if (!result->HasError() && state.sirius_context) {
+        auto const [role, after] =
+          state.sirius_context->get_scan_manager().default_io_attribution();
+        auto const& before = attr_before.second;
+        auto const delta   = [](std::uint64_t a, std::uint64_t b) noexcept {
+          return a >= b ? a - b : 0;
+        };
+        auto const d_host   = delta(after.demand_host_bytes, before.demand_host_bytes);
+        auto const d_pref   = delta(after.prefetch_bytes, before.prefetch_bytes);
+        auto const d_dev    = delta(after.demand_device_bytes, before.demand_device_bytes);
+        auto const d_dual   = delta(after.dual_target_bytes, before.dual_target_bytes);
+        auto const d_hit    = delta(after.cache_hit_bytes, before.cache_hit_bytes);
+        auto const d_hcalls = delta(after.host_read_io_calls, before.host_read_io_calls);
+        auto const d_merged =
+          delta(after.dual_target_merged_slices, before.dual_target_merged_slices);
+        auto const d_subrange = delta(after.dual_target_strict_subrange_slices,
+                                      before.dual_target_strict_subrange_slices);
+        auto const d_errs     = delta(after.error_count, before.error_count);
+        SIRIUS_LOG_INFO(
+          "[io_attribution] query_delta role={} scan_backend_bytes={} demand_host_bytes={} "
+          "prefetch_bytes={} demand_device_bytes={} dual_target_bytes={} cache_hit_bytes={} "
+          "host_read_io_calls={} dual_target_merged_slices={} "
+          "dual_target_strict_subrange_slices={} error_count={}",
+          cucascade::io::to_string(role),
+          d_host + d_pref + d_dev + d_dual,
+          d_host,
+          d_pref,
+          d_dev,
+          d_dual,
+          d_hit,
+          d_hcalls,
+          d_merged,
+          d_subrange,
+          d_errs);
+      }
 
       if (result->HasError()) {
         gpu_error  = result->GetErrorObject();
@@ -616,9 +658,11 @@ duckdb::SourceResultType PhysicalSiriusExecution::GetDataInternal(
         }
       }
       result = run_cpu_fallback_plan(context.client, *cpu_plan, state.cpu_executor);
+      SIRIUS_LOG_INFO("Transparent execution: CPU fallback query completed");
+    } else {
+      SIRIUS_LOG_INFO("Transparent GPU execution: query completed");
     }
 
-    SIRIUS_LOG_INFO("Transparent GPU execution: query completed");
     state.result.emplace(std::move(result));
   }
 

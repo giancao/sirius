@@ -550,7 +550,8 @@ try {
   named.uring                 = sm.uring_n_reactors.user_defined();
   named.rest                  = sm.rest_n_reactors.user_defined();
 
-  auto& uring = sm_cfg.uring;
+  sm_cfg.local_read_provider = sm.uring.provider.get();
+  auto& uring                = sm_cfg.uring;
   if (auto const* scans = sm.uring.n_max_concurrent_scans.get_if()) {
     uring.n_max_concurrent_scans          = *scans;
     uring.n_max_concurrent_scans_explicit = true;
@@ -777,6 +778,10 @@ try {
     cfg.block_size                 = space.block_size.get().count();
     cfg.pool_size                  = space.pool_size.get();
     cfg.initial_number_pools       = space.initial_number_pools.get();
+    if (sm_cfg.backend == scan_manager::io_backend::native &&
+        sm_cfg.local_read_provider == cucascade::io::local_read_provider_type::kvikio) {
+      cfg.make_portable = true;
+    }
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   for (auto const& space : user.space.disk) {
@@ -1048,6 +1053,14 @@ try {
     gpu_cfg.setup_configurator(builder);
     host_cfg.setup_configurator(builder);
     disk_cfg.setup_configurator(builder);
+    // KvikIO's external HOST staging pool validates CU_MEMHOSTREGISTER_PORTABLE on every
+    // page (R09). Enable portable pinned host memory even on single-GPU hosts whenever
+    // uring.provider is set to kvikio.
+    if (settings._scan_manager_config.backend == scan_manager::io_backend::native &&
+        settings._scan_manager_config.local_read_provider ==
+          cucascade::io::local_read_provider_type::kvikio) {
+      builder.set_host_portability(true);
+    }
     if (auto bytes = std::get_if<std::uint64_t>(&gpu_cfg.usage_limit)) {
       // Resolve selected devices through the same configurator before its byte-limit assertion.
       auto capacity_builder = builder;
