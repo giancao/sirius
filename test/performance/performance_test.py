@@ -13,9 +13,12 @@
 # =============================================================================
 
 import argparse
+from collections import Counter
 import csv
 import datetime as datetime_module
+import filecmp
 import glob
+import hashlib
 import json
 import math
 import os
@@ -24,6 +27,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime, time as dtime, timedelta
 from decimal import Decimal
@@ -241,6 +245,7 @@ def setup_benchmark_dir(
     concurrency=1,
     concurrency_mode="identical",
     benchmark="tpch",
+    uring_provider=None,
 ):
     """Create the benchmark output directory and return its paths.
 
@@ -273,6 +278,11 @@ def setup_benchmark_dir(
     if name:
         benchmark_name = f"{benchmark_name}_{name}"
     benchmark_dir = os.path.join(output_root, benchmark_name)
+    # Query keys are process-local. Never append to another run's daily log.
+    try:
+        os.makedirs(benchmark_dir)
+    except FileExistsError:
+        benchmark_dir = tempfile.mkdtemp(prefix=benchmark_name + "_", dir=output_root)
     csv_dir = os.path.join(benchmark_dir, "csv")
     log_dir = os.path.join(benchmark_dir, "log_dir")
     os.makedirs(csv_dir, exist_ok=True)
@@ -308,6 +318,7 @@ def setup_benchmark_dir(
         "nsys_profile": precmd == "nsys",
         "runtime_file": os.path.relpath(runtime_csv, benchmark_dir),
         "duckdb_results_source": duckdb_results_source,
+        "uring_provider": uring_provider,
     }
     with open(os.path.join(benchmark_dir, "metadata.json"), "w") as f:
         json.dump(metadata, f, indent=2)
@@ -583,7 +594,7 @@ def _plant(doc, keys, values):
 
 
 def check_profile_sanity(
-    profile_name, overrides, config_path, engine, pin, source=None
+    profile_name, overrides, config_path, engine, pin, source=None, uring_overrides=None
 ):
     """Validate the run's inputs before anything runs.
 
@@ -619,6 +630,14 @@ def check_profile_sanity(
                         warnings.append(
                             f"config sets cache.{key}={have!r}; "
                             f"{label} overrides it to {wanted!r}"
+                        )
+                existing_uring = _dig(doc, URING_CONFIG_PATH) or {}
+                for key, wanted in (uring_overrides or {}).items():
+                    have = existing_uring.get(key)
+                    if have is not None and have != wanted:
+                        warnings.append(
+                            f"config sets uring.{key}={have!r}; "
+                            f"--uring-provider overrides it to {wanted!r}"
                         )
     else:
         warnings.append(
@@ -734,10 +753,10 @@ def drop_os_cache(source, data_source="parquet", workload=None):
                 evicted += 1
         except OSError as e:
             log(f"WARNING: fadvise({path}): {e}")
-    log(f"posix_fadvise(DONTNEED) applied to {evicted} file(s)")
-    if files and evicted == 0:
+    log(f"posix_fadvise(DONTNEED) applied to {evicted}/{len(files)} file(s)")
+    if files and evicted < len(files):
         raise RuntimeError(
-            f"drop_os_cache failed to evict any of {len(files)} local input file(s)"
+            f"drop_os_cache only evicted {evicted}/{len(files)} local input file(s)"
         )
 
 
@@ -948,8 +967,7 @@ def time_query(
     if use_gpu:
         log("  SET gpu_execution = true (GPU/sirius)")
         con.execute("SET gpu_execution = true;")
-        if workload is not None:
-            con.execute("SET enable_duckdb_fallback = false")
+        con.execute("SET enable_duckdb_fallback = false")
     elif profile_path is not None:
         # DuckDB CPU profiling: emit a per-operator JSON profile for the next
         # query. 'detailed' mode includes the physical operator tree (with
@@ -991,11 +1009,18 @@ def _query_dir(benchmark_dir, engine_name, qnum):
     return qdir
 
 
-def _write_result(benchmark_dir, engine_name, qnum, rows):
-    path = os.path.join(_query_dir(benchmark_dir, engine_name, qnum), "result.txt")
+def _write_result(benchmark_dir, engine_name, qnum, rows, iteration=None):
+    qdir = _query_dir(benchmark_dir, engine_name, qnum)
+    path = os.path.join(qdir, "result.txt")
+    if iteration is not None:
+        iter_dir = os.path.join(qdir, f"iter_{iteration}")
+        os.makedirs(iter_dir, exist_ok=True)
+        path = os.path.join(iter_dir, "result.txt")
     with open(path, "w") as f:
         for row in rows:
             f.write(repr(row) + "\n")
+    if iteration is not None:
+        shutil.copyfile(path, os.path.join(qdir, "result.txt"))
 
 
 class RuntimeCsv:
@@ -1097,7 +1122,7 @@ def _run_one(
         **({"workload": workload, "result_format": result_format} if workload else {}),
     )
     writer.record(name, qnum, it, elapsed)
-    _write_result(benchmark_dir, name, qnum, rows)
+    _write_result(benchmark_dir, name, qnum, rows, iteration=it)
     if workload is not None:
         from scale_bench import GRAPH_QUERIES
 
@@ -1503,6 +1528,8 @@ def _build_precmd_temp_sql(
         parts.append(emit_pin(qnum, source, data_source))
 
     parts.append("SET gpu_execution = true;")
+    if result_format == "rows":
+        parts.append("SET enable_duckdb_fallback = false;")
     # Open the nsys capture range BEFORE the first (cold) iteration so the cold
     # run is profiled too. LOAD initializes the GPU pools before this range;
     # only query execution (cold + every hot iteration) is captured.
@@ -1580,6 +1607,8 @@ def _run_nsys_s3_child(
         if pin != "none":
             _execute_multi(con, emit_pin(qnum, source, pin_globs=s3_input.pin_globs()))
         con.execute("SET gpu_execution = true;")
+        if result_format == "rows":
+            con.execute("SET enable_duckdb_fallback = false")
         s3_input.refresh_secret(con, True)
         runtimes = []
         con.execute("CALL profiler_start();")
@@ -2020,17 +2049,13 @@ def split_sirius_log(log_dir, benchmark_dir, queries, iterations, query_texts):
     if not log_files:
         log("No sirius*.log found; skipping per-query log split")
         return
-    log_path = log_files[0]
-    log(f"Splitting {log_path} per query")
-    with open(log_path, errors="replace") as f:
-        lines = f.readlines()
+    log(f"Splitting {len(log_files)} Sirius log file(s) per query")
+    lines = []
+    for log_path in log_files:
+        with open(log_path, errors="replace") as f:
+            lines.extend(f.readlines())
 
-    def _norm(sql):
-        # Mirror SiriusContext::QueryBegin whitespace collapsing, drop a trailing ';',
-        # and lowercase so the match is exact but tolerant of formatting differences.
-        return " ".join(sql.split()).rstrip(";").strip().lower()
-
-    known = {_norm(query_texts[query_name(q)]): q for q in queries}
+    known = {_norm_sql_for_log(query_texts[query_name(q)]): q for q in queries}
 
     begin_marker = "QueryBegin: "
     sql_marker = " SQL: "
@@ -2042,7 +2067,7 @@ def split_sirius_log(log_dir, benchmark_dir, queries, iterations, query_texts):
         sql_pos = line.find(sql_marker, pos)
         if sql_pos == -1:
             continue
-        qnum = known.get(_norm(line[sql_pos + len(sql_marker) :]))
+        qnum = known.get(_norm_sql_for_log(line[sql_pos + len(sql_marker) :]))
         if qnum is not None:
             begins.append((qnum, i))
 
@@ -2075,20 +2100,77 @@ def split_sirius_log(log_dir, benchmark_dir, queries, iterations, query_texts):
 
 
 _ATTR_LINE_RE = re.compile(r"\[io_attribution\]\s+(query_delta|session_total)\s+(.*)")
+_QUERY_BEGIN_KEY_RE = re.compile(
+    r"QueryBegin:\s+instance=(\S+)\s+connection=(\d+)\s+query=(\d+)\s+SQL:\s+(.*)"
+)
+_GPU_COMPLETE_KEY_RE = re.compile(
+    r"Transparent GPU execution: query completed(?:\s+\(instance=(\S+)\s+connection=(\d+)\s+query=(\d+)\))?"
+)
+_LOG_ERROR_RE = re.compile(r"^(?:\[[^]]+\]\s+)?\[(?:error|critical)\]", re.I)
 
 
-def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=None):
+def _norm_sql_for_log(sql):
+    # QueryBegin collapses whitespace but preserves case, including SQL literals.
+    return " ".join(sql.split()).rstrip(";").strip()
+
+
+def _resolve_effective_provider(explicit_provider, benchmark_dir, config_path):
+    if explicit_provider is not None:
+        return explicit_provider
+    for candidate in (
+        os.path.join(benchmark_dir, "resolved_config.yaml"),
+        config_path,
+    ):
+        if candidate and os.path.isfile(candidate):
+            try:
+                doc = _load_yaml(candidate)
+                sm = _dig(doc, ("sirius", "executor", "scan_manager")) or {}
+                if sm.get("backend") == "cufile":
+                    return None
+                prov = (_dig(doc, URING_CONFIG_PATH) or {}).get("provider")
+                if prov:
+                    return str(prov)
+            except Exception:
+                pass
+    return "native"
+
+
+def audit_sirius_logs(
+    log_dir,
+    benchmark_dir,
+    expected_runs,
+    expected_provider=None,
+    queries=None,
+    query_texts=None,
+    require_backend_bytes=False,
+    allow_shortfall=False,
+):
     """Verify truthful GPU execution (zero silent CPU fallback) and R12 I/O attribution."""
     log_files = sorted(glob.glob(os.path.join(log_dir, "sirius*.log")))
     if not log_files:
-        log("WARNING: no sirius*.log found for GPU/attribution audit")
-        return None
+        raise SystemExit(
+            f"Sirius GPU/attribution audit failed: no sirius*.log found in {log_dir}"
+        )
     gpu_completed = 0
+    correlated_gpu_completions = Counter()
+    correlated_query_deltas = Counter()
+    benchmark_query_keys = {}
+    observed_runs = Counter()
+    active = {}
+    problems = []
+    known_sql = (
+        {_norm_sql_for_log(query_texts[query_name(q)]): q for q in queries}
+        if (queries is not None and query_texts is not None)
+        else {}
+    )
     cpu_fallbacks = 0
+    fallback_seen = False
     query_deltas = []
     session_totals = []
     conservation_errors = []
     role_mismatches = []
+    io_error_records = []
+    io_canceled_records = []
     expected_role = (
         f"scan_{expected_provider}" if expected_provider is not None else None
     )
@@ -2096,13 +2178,51 @@ def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=N
     for log_path in log_files:
         with open(log_path, errors="replace") as f:
             for line in f:
-                if "Transparent GPU execution: query completed" in line:
+                if _LOG_ERROR_RE.match(line):
+                    problems.append(f"error in {os.path.basename(log_path)}")
+                bm = _QUERY_BEGIN_KEY_RE.search(line)
+                if bm:
+                    fallback_seen = False
+                    qnum = known_sql.get(_norm_sql_for_log(bm.group(4)))
+                    key = (bm.group(1), int(bm.group(2)), int(bm.group(3)))
+                    if key in benchmark_query_keys:
+                        problems.append(f"duplicate benchmark QueryBegin for {key}")
+                    active[key[:2]] = key
+                    if qnum is not None:
+                        benchmark_query_keys[key] = (
+                            query_name(qnum),
+                            observed_runs[qnum],
+                        )
+                        observed_runs[qnum] += 1
+                    # A SQL literal may itself contain an event's text.
+                    continue
+                if (
+                    expected_role
+                    and "backend uring did not build its prefetching cache" in line
+                ):
+                    problems.append("requested uring cache was unavailable")
+                gm = _GPU_COMPLETE_KEY_RE.search(line)
+                if gm:
+                    if gm.group(1) is not None:
+                        key = (gm.group(1), int(gm.group(2)), int(gm.group(3)))
+                        if known_sql and key not in benchmark_query_keys:
+                            continue
+                        if known_sql and active.get(key[:2]) != key:
+                            problems.append(f"GPU completion outside query {key}")
+                        correlated_gpu_completions[key] += 1
+                    elif known_sql:
+                        problems.append("unkeyed GPU completion")
                     gpu_completed += 1
                 if (
                     "falling back to DuckDB CPU" in line
                     or "CPU fallback query completed" in line
+                    or "Transparent execution fallback" in line
                 ):
-                    cpu_fallbacks += 1
+                    # The serial runner logs both the warning and completion
+                    # for a single replay. Either alone still fails the gate.
+                    if not fallback_seen:
+                        cpu_fallbacks += 1
+                        fallback_seen = True
                 m = _ATTR_LINE_RE.search(line)
                 if not m:
                     continue
@@ -2111,7 +2231,39 @@ def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=N
                 for tok in m.group(2).split():
                     if "=" in tok:
                         k, v = tok.split("=", 1)
-                        kv[k] = v if k == "role" else int(v)
+                        if k in kv:
+                            problems.append(f"duplicate {kind} field {k}")
+                        kv[k] = v if k in ("role", "instance") else int(v)
+                if kind == "query_delta":
+                    key = (kv.get("instance"), kv.get("connection"), kv.get("query"))
+                    if known_sql and key not in benchmark_query_keys:
+                        # Control statements and setup reads cannot supply benchmark bytes.
+                        continue
+                    if known_sql and active.get(key[:2]) != key:
+                        problems.append(f"query_delta outside query {key}")
+                    correlated_query_deltas[key] += 1
+                    query_deltas.append(kv)
+                else:
+                    session_totals.append(kv)
+                # A truncated line must not turn missing error counters into zeros.
+                required = {
+                    "scan_backend_bytes",
+                    "demand_host_bytes",
+                    "prefetch_bytes",
+                    "demand_device_bytes",
+                    "dual_target_bytes",
+                    "cache_hit_bytes",
+                    "error_count",
+                    "canceled_count",
+                    "disk_spill_read_bytes",
+                    "disk_spill_write_bytes",
+                    "disk_spill_error_count",
+                    "disk_spill_canceled_count",
+                }
+                if missing := required.difference(kv):
+                    problems.append(f"incomplete {kind}: missing {sorted(missing)}")
+                if any(kv.get(k, 0) < 0 for k in required):
+                    problems.append(f"negative counter in {kind}")
                 lhs = kv.get("scan_backend_bytes", -1)
                 rhs = (
                     kv.get("demand_host_bytes", 0)
@@ -2121,16 +2273,38 @@ def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=N
                 )
                 if lhs != rhs:
                     conservation_errors.append((kind, lhs, rhs))
-                if expected_role and kv.get("role") not in (expected_role, None):
+                if expected_role and kv.get("role") != expected_role:
                     role_mismatches.append((kind, kv.get("role"), expected_role))
-                if kind == "query_delta":
-                    query_deltas.append(kv)
-                else:
-                    session_totals.append(kv)
+                for prefix in ("", "disk_spill_"):
+                    if errors := kv.get(prefix + "error_count", 0):
+                        io_error_records.append((prefix + kind, errors))
+                    if canceled := kv.get(prefix + "canceled_count", 0):
+                        io_canceled_records.append((prefix + kind, canceled))
+    matched_benchmark_gpu = sum(
+        correlated_gpu_completions[key] == 1 for key in benchmark_query_keys
+    )
+    matched_benchmark_deltas = sum(
+        correlated_query_deltas[key] == 1 for key in benchmark_query_keys
+    )
 
     summary = {
         "expected_runs": expected_runs,
         "gpu_completed": gpu_completed,
+        "benchmark_query_begins": len(benchmark_query_keys),
+        "benchmark_runs": [
+            dict(
+                query=q,
+                iteration=it,
+                instance=k[0],
+                connection=k[1],
+                ordinal=k[2],
+                completions=correlated_gpu_completions[k],
+                deltas=correlated_query_deltas[k],
+            )
+            for k, (q, it) in benchmark_query_keys.items()
+        ],
+        "matched_benchmark_gpu_completions": matched_benchmark_gpu,
+        "matched_benchmark_query_deltas": matched_benchmark_deltas,
         "cpu_fallbacks": cpu_fallbacks,
         "expected_provider": expected_provider,
         "query_delta_count": len(query_deltas),
@@ -2164,12 +2338,15 @@ def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=N
         "session_totals": session_totals,
         "conservation_errors": conservation_errors,
         "role_mismatches": role_mismatches,
+        "io_error_records": io_error_records,
+        "io_canceled_records": io_canceled_records,
     }
     audit_path = os.path.join(benchmark_dir, "io_attribution_audit.json")
     with open(audit_path, "w") as out:
         json.dump(summary, out, indent=2)
     log(
         f"Sirius audit: gpu_completed={gpu_completed}/{expected_runs} "
+        f"correlated={matched_benchmark_gpu}/{len(benchmark_query_keys)} "
         f"cpu_fallbacks={cpu_fallbacks} "
         f"backend_bytes={summary['sum_query_delta_backend_bytes']} "
         f"(host={summary['sum_query_delta_demand_host_bytes']}, "
@@ -2178,22 +2355,104 @@ def audit_sirius_logs(log_dir, benchmark_dir, expected_runs, expected_provider=N
         f"dual={summary['sum_query_delta_dual_target_bytes']}) "
         f"cache_hit_bytes={summary['sum_query_delta_cache_hit_bytes']} -> {audit_path}"
     )
-    problems = []
     if cpu_fallbacks > 0:
         problems.append(f"detected {cpu_fallbacks} silent CPU fallback(s) in GPU run")
-    if gpu_completed < expected_runs:
-        problems.append(
-            f"expected at least {expected_runs} GPU query completions, saw {gpu_completed}"
+    if not allow_shortfall:
+        if known_sql:
+            iterations, remainder = divmod(expected_runs, len(queries))
+            expected = Counter({q: iterations for q in queries})
+            if remainder or observed_runs != expected:
+                problems.append(
+                    f"benchmark QueryBegin counts differ: expected {dict(expected)}, saw {dict(observed_runs)}"
+                )
+            if matched_benchmark_gpu != expected_runs:
+                problems.append(
+                    f"expected one GPU completion per run, matched {matched_benchmark_gpu}/{expected_runs}"
+                )
+            if matched_benchmark_deltas != expected_runs:
+                problems.append(
+                    f"expected one query_delta per run, matched {matched_benchmark_deltas}/{expected_runs}"
+                )
+        else:
+            if gpu_completed < expected_runs:
+                problems.append(
+                    f"expected at least {expected_runs} GPU query completions, saw {gpu_completed}"
+                )
+            if len(query_deltas) < expected_runs:
+                problems.append(
+                    f"expected at least {expected_runs} [io_attribution] query_delta records, saw {len(query_deltas)}"
+                )
+    if len(session_totals) < 1:
+        problems.append("missing [io_attribution] session_total record in Sirius log")
+    else:
+        sum_session_bytes = sum(
+            st.get("scan_backend_bytes", 0) for st in session_totals
         )
+        if sum_session_bytes < summary["sum_query_delta_backend_bytes"]:
+            problems.append(
+                f"session_total scan_backend_bytes ({sum_session_bytes}) < "
+                f"sum(query_delta) ({summary['sum_query_delta_backend_bytes']})"
+            )
     if conservation_errors:
         problems.append(f"I/O attribution conservation errors: {conservation_errors}")
     if role_mismatches:
         problems.append(f"I/O attribution role mismatches: {role_mismatches}")
+    if io_error_records:
+        problems.append(f"non-zero I/O attribution error_count: {io_error_records}")
+    if io_canceled_records:
+        problems.append(
+            f"non-zero I/O attribution canceled_count: {io_canceled_records}"
+        )
+    if (
+        not allow_shortfall
+        and require_backend_bytes
+        and summary["sum_query_delta_backend_bytes"] <= 0
+    ):
+        problems.append(
+            "expected positive scan_backend_bytes on unpinned cold local benchmark run"
+        )
     if problems:
         raise SystemExit(
             "Sirius GPU/attribution audit failed:\n  - " + "\n  - ".join(problems)
         )
     return summary
+
+
+def verify_runtime_completeness(runtime_csv, engines, queries, iterations):
+    """Verify runtimes.csv contains finite non-negative timings for every (engine, query, iteration)."""
+    expected = {
+        (engine, query_name(q), it)
+        for engine in engines
+        for q in queries
+        for it in range(iterations)
+    }
+    seen = {}
+    problems = []
+    with open(runtime_csv, newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if row["query"] == "TOTAL":
+                continue
+            key = (row["engine"], row["query"], int(row["iteration"]))
+            if key in seen:
+                problems.append(f"duplicate runtime row for {key}")
+                continue
+            val = float(row["runtime_s"])
+            if not math.isfinite(val) or val < 0.0:
+                problems.append(
+                    f"non-finite or negative runtime for {key}: {row['runtime_s']}"
+                )
+            seen[key] = val
+    missing = sorted(expected - set(seen))
+    if missing:
+        problems.append(f"missing {len(missing)} runtime row(s): {missing[:5]}")
+    extra = sorted(set(seen) - expected)
+    if extra:
+        problems.append(f"unexpected runtime row(s): {extra[:5]}")
+    if problems:
+        raise SystemExit(
+            "Runtime completeness check failed:\n  - " + "\n  - ".join(problems)
+        )
 
 
 _TPCH_ORDER_KEYS = {
@@ -2231,24 +2490,82 @@ def _order_keys_equal(row_a, row_b, order_keys, abs_tol):
     )
 
 
-def _is_order_key_monotonic(prev_row, cur_row, order_keys, abs_tol):
+def _canonical_sort_value(v):
+    if v is None:
+        return (0, 0)
+    if isinstance(v, bool):
+        return (1, int(v))
+    if isinstance(v, (int, Decimal)):
+        return (2, Decimal(v).normalize())
+    if isinstance(v, float):
+        return (2, Decimal(str(round(v, 9))))
+    return (3, type(v).__name__, str(v))
+
+
+def _canonical_row_key(row):
+    return tuple(_canonical_sort_value(v) for v in row)
+
+
+def _match_tie_group(duck_group, sir_group, base_index, abs_tol):
+    duck_sorted = sorted(duck_group, key=_canonical_row_key)
+    sir_sorted = sorted(sir_group, key=_canonical_row_key)
+    if all(_rows_match(d, s, abs_tol) for d, s in zip(duck_sorted, sir_sorted)):
+        return None
+    # Float values within abs_tol across a rounding boundary can sort into adjacent slots;
+    # fall back to exact tolerance-aware matching inside the tie group.
+    used = [False] * len(sir_sorted)
+    for offset, d in enumerate(duck_sorted):
+        found = False
+        for k, s in enumerate(sir_sorted):
+            if not used[k] and _rows_match(d, s, abs_tol):
+                used[k] = True
+                found = True
+                break
+        if not found:
+            return (base_index + offset, d, sir_sorted[offset])
+    return None
+
+
+def _is_order_key_monotonic(prev_row, cur_row, order_keys, abs_tol, nulls_last_by_col):
     for col, desc in order_keys:
         a, b = prev_row[col], cur_row[col]
         if _order_key_values_equal(a, b, abs_tol):
             continue
         if a is None or b is None:
-            return False
+            nulls_last = nulls_last_by_col.get(col)
+            if nulls_last is None:
+                nulls_last = b is None
+                nulls_last_by_col[col] = nulls_last
+            return (b is None) if nulls_last else (a is None)
         return (a > b) if desc else (a < b)
     return True
 
 
-def _validate_ordered_rows(duck_rows, sir_rows, order_keys, abs_tol):
+def _limit_tie_matches(sql, fetch_boundary, order_keys, start, duck_rows, sir_rows):
+    """Only a LIMIT cutting an equal-key group permits different rows at the end."""
+    limit = re.search(r"\blimit\s+(\d+)\s*;?\s*$", sql, re.I)
+    if not fetch_boundary or not limit or int(limit[1]) != len(duck_rows):
+        return False
+    boundary = duck_rows[start]
+    columns = ", ".join(f"c{i}" for i in range(len(boundary)))
+    predicate = " AND ".join(f"c{i} IS NOT DISTINCT FROM ?" for i, _ in order_keys)
+    # The SQL comes from the current TPC-H renderer, never the reference directory.
+    query = f"SELECT * FROM ({sql[:limit.start()]}) AS t({columns}) WHERE {predicate}"
+    complete = Counter(fetch_boundary(query, [boundary[i] for i, _ in order_keys]))
+    return all(Counter(rows[start:]) <= complete for rows in (duck_rows, sir_rows))
+
+
+def _validate_ordered_rows(
+    duck_rows, sir_rows, order_keys, abs_tol, sql="", fetch_boundary=None
+):
     """Validate ORDER BY rows: enforce monotonic sort keys while allowing permutations within equal-key tie groups."""
-    for i in range(1, len(sir_rows)):
-        if not _is_order_key_monotonic(
-            sir_rows[i - 1], sir_rows[i], order_keys, abs_tol
-        ):
-            return (i, duck_rows[i], sir_rows[i])
+    nulls_last_by_col = {}
+    for rows in (duck_rows, sir_rows):
+        for i in range(1, len(rows)):
+            if not _is_order_key_monotonic(
+                rows[i - 1], rows[i], order_keys, abs_tol, nulls_last_by_col
+            ):
+                return (i, duck_rows[i], sir_rows[i])
     n = len(duck_rows)
     i = 0
     while i < n:
@@ -2258,64 +2575,190 @@ def _validate_ordered_rows(duck_rows, sir_rows, order_keys, abs_tol):
         ):
             j += 1
         if j - i == 1:
-            if not _rows_match(duck_rows[i], sir_rows[i], abs_tol):
-                return (i, duck_rows[i], sir_rows[i])
+            mismatch = (
+                None
+                if _rows_match(duck_rows[i], sir_rows[i], abs_tol)
+                else (i, duck_rows[i], sir_rows[i])
+            )
         else:
-            for k in range(i, j):
-                if not _order_keys_equal(
-                    duck_rows[i], sir_rows[k], order_keys, abs_tol
-                ):
-                    return (k, duck_rows[k], sir_rows[k])
-            duck_group = sorted(duck_rows[i:j], key=lambda x: str(x))
-            sir_group = sorted(sir_rows[i:j], key=lambda x: str(x))
-            for offset, (d, s) in enumerate(zip(duck_group, sir_group)):
-                if not _rows_match(d, s, abs_tol):
-                    return (i + offset, d, s)
+            mismatch = _match_tie_group(duck_rows[i:j], sir_rows[i:j], i, abs_tol)
+        if mismatch is not None:
+            if (
+                j != n
+                or not all(
+                    _order_keys_equal(duck_rows[i], s, order_keys, abs_tol)
+                    for s in sir_rows[i:j]
+                )
+                or not _limit_tie_matches(
+                    sql, fetch_boundary, order_keys, i, duck_rows, sir_rows
+                )
+            ):
+                return mismatch
         i = j
     return None
 
 
 def _has_top_level_order_by(sql):
-    """Return True if SQL has a top-level ORDER BY clause outside parentheses."""
+    """Return True if SQL has a top-level ORDER BY clause outside parentheses, strings, and comments."""
     if not sql:
         return False
     depth = 0
     in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
     top_chars = []
-    for ch in sql:
-        if ch == "'" and not in_single:
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            top_chars.append(" ")
+            i += 1
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                top_chars.append("  ")
+                i += 2
+            else:
+                top_chars.append(" ")
+                i += 1
+        elif in_single:
+            if ch == "'" and nxt == "'":
+                top_chars.append("  ")
+                i += 2
+            elif ch == "'":
+                in_single = False
+                top_chars.append(" ")
+                i += 1
+            else:
+                top_chars.append(" ")
+                i += 1
+        elif in_double:
+            if ch == '"' and nxt == '"':
+                top_chars.append("  ")
+                i += 2
+            elif ch == '"':
+                in_double = False
+                top_chars.append(" ")
+                i += 1
+            else:
+                top_chars.append(" ")
+                i += 1
+        elif ch == "-" and nxt == "-":
+            in_line_comment = True
+            top_chars.append("  ")
+            i += 2
+        elif ch == "/" and nxt == "*":
+            in_block_comment = True
+            top_chars.append("  ")
+            i += 2
+        elif ch == "'":
             in_single = True
             top_chars.append(" ")
-        elif ch == "'" and in_single:
-            in_single = False
+            i += 1
+        elif ch == '"':
+            in_double = True
             top_chars.append(" ")
-        elif in_single:
-            top_chars.append(" ")
+            i += 1
         elif ch == "(":
             depth += 1
             top_chars.append(" ")
+            i += 1
         elif ch == ")":
             depth = max(0, depth - 1)
             top_chars.append(" ")
+            i += 1
         elif depth == 0:
             top_chars.append(ch)
+            i += 1
         else:
             top_chars.append(" ")
+            i += 1
     return bool(re.search(r"\border\s+by\b", "".join(top_chars), re.IGNORECASE))
 
 
-def validate(sirius_dir, duckdb_dir, queries, workload=None, query_texts=None):
+def _compare_result_pair(
+    duck_path, sir_path, qname, workload, query_texts, fetch_boundary=None
+):
+    sql = (query_texts or {}).get(qname, "")
+    # Only TPC-H has a known ordering contract. Other workloads can have ties
+    # on a subset of the output columns and retain multiset comparison.
+    order_keys = _TPCH_ORDER_KEYS.get(qname) if workload is None else None
+    if order_keys and query_texts is not None and not _has_top_level_order_by(sql):
+        order_keys = None
+    if not order_keys:
+        with open(duck_path, "rb") as fd, open(sir_path, "rb") as fs:
+            if fd.read() == fs.read():
+                return ("success", None, "byte-exact match")
+    try:
+        duck_rows = _load_result_file(duck_path)
+        sir_rows = _load_result_file(sir_path)
+    except Exception as e:
+        return ("error", f"parse error - {e}", None)
+    if len(duck_rows) != len(sir_rows):
+        return (
+            "validation",
+            f"row count mismatch - duckdb={len(duck_rows)} sirius={len(sir_rows)}",
+            None,
+        )
+    if order_keys and duck_rows and query_texts is None:
+        if any(col >= len(duck_rows[0]) for col, _ in order_keys):
+            order_keys = None
+    if order_keys is not None:
+        try:
+            mismatch = _validate_ordered_rows(
+                duck_rows, sir_rows, order_keys, VALIDATION_ABS_TOL, sql, fetch_boundary
+            )
+        except Exception as exc:
+            return ("error", f"ORDER BY validation failed: {exc}", None)
+    else:
+        duck_cmp = sorted(duck_rows, key=_canonical_row_key)
+        sir_cmp = sorted(sir_rows, key=_canonical_row_key)
+        mismatch = None
+        for i, (d, s) in enumerate(zip(duck_cmp, sir_cmp)):
+            if not _rows_match(d, s, VALIDATION_ABS_TOL):
+                mismatch = (i, d, s)
+                break
+    if mismatch is None:
+        mode_note = "order-preserving" if order_keys else "unordered"
+        return (
+            "success",
+            None,
+            f"within tolerance ({mode_note}, abs_tol={VALIDATION_ABS_TOL}, {len(duck_rows)} rows)",
+        )
+    i, d, s = mismatch
+    order_note = " (ORDER BY order check)" if order_keys else ""
+    return (
+        "validation",
+        f"row {i} mismatch{order_note}: duckdb={d} sirius={s}",
+        None,
+    )
+
+
+def validate(
+    sirius_dir,
+    duckdb_dir,
+    queries,
+    workload=None,
+    query_texts=None,
+    iterations=None,
+    fetch_boundary=None,
+    iteration_results=None,
+):
     """Compare saved Sirius vs DuckDB result.txt files under two independent directories.
 
-    Each is a directory of q<N>/result.txt files — sirius_dir and duckdb_dir
-    need not share a parent, so a DuckDB reference captured anywhere (e.g. via
-    --duckdb-results) can be validated in place, with nothing copied.
+    Each is a directory of q<N>/result.txt (and optional q<N>/iter_<i>/result.txt)
+    files — sirius_dir and duckdb_dir need not share a parent, so a DuckDB reference
+    captured anywhere (e.g. via --duckdb-results) can be validated in place, with
+    nothing copied.
 
-    Mirrors compare_results.py: byte-exact match first, then a tolerance-aware
-    fallback (abs_tol=VALIDATION_ABS_TOL on Python float values only; strict
-    equality on Decimal/int/str/date/etc.). No query re-execution, no DuckDB
-    connection — safe to run after the GPU pool from the timed pass is still
-    resident.
+    Ordered TPC-H results must be monotonic even when byte-identical. Only
+    differing rows tied at a LIMIT boundary need an untimed CPU lookup.
+    VALIDATION_ABS_TOL applies to Python floats only.
 
     Returns dict[qnum, {"status": "success"|"validation"|"error", "detail": str|None}].
     "error" covers missing/unparsable result files (structural failure, no
@@ -2359,71 +2802,62 @@ def validate(sirius_dir, duckdb_dir, queries, workload=None, query_texts=None):
             results[qnum] = {"status": "error", "detail": detail}
             continue
         duck_path = os.path.join(duckdb_dir, qname, "result.txt")
-        sir_path = os.path.join(sirius_dir, qname, "result.txt")
-        if not os.path.exists(duck_path) or not os.path.exists(sir_path):
+        sir_qdir = os.path.join(sirius_dir, qname)
+        iter_paths = sorted(glob.glob(os.path.join(sir_qdir, "iter_*", "result.txt")))
+        if not os.path.exists(duck_path):
             print(f"❌ {qname}: missing result.txt (duckdb or sirius)")
             results[qnum] = {
                 "status": "error",
                 "detail": "missing result.txt (duckdb or sirius)",
             }
             continue
-        with open(duck_path, "rb") as fd, open(sir_path, "rb") as fs:
-            if fd.read() == fs.read():
-                print(f"✓ {qname}: byte-exact match")
-                results[qnum] = {"status": "success", "detail": None}
+        sir_path = os.path.join(sir_qdir, "result.txt")
+        if iterations is not None:
+            expected = [
+                os.path.join(sir_qdir, f"iter_{it}", "result.txt")
+                for it in range(iterations)
+            ]
+            if set(iter_paths) != set(expected):
+                detail = f"expected result.txt in iter_0 through iter_{iterations - 1}, found {[Path(p).parent.name for p in iter_paths]}"
+                print(f"❌ {qname}: {detail}")
+                results[qnum] = {"status": "error", "detail": detail}
                 continue
-        try:
-            duck_rows = _load_result_file(duck_path)
-            sir_rows = _load_result_file(sir_path)
-        except Exception as e:
-            print(f"❌ {qname}: parse error - {e}")
-            results[qnum] = {"status": "error", "detail": f"parse error - {e}"}
+            iter_paths = expected
+        targets = list(iter_paths)
+        if os.path.exists(sir_path):
+            targets.append(sir_path)
+        if not targets:
+            results[qnum] = {"status": "error", "detail": "missing result.txt (sirius)"}
             continue
-        if len(duck_rows) != len(sir_rows):
-            detail = (
-                f"row count mismatch - duckdb={len(duck_rows)} sirius={len(sir_rows)}"
+
+        final_status = "success"
+        final_detail = None
+        last_note = None
+        for it, sp in enumerate(targets):
+            # The compatibility copy normally duplicates the final iteration.
+            if sp == sir_path and iter_paths and iterations is not None:
+                if filecmp.cmp(sp, iter_paths[-1], shallow=False):
+                    continue
+            status, detail, note = _compare_result_pair(
+                duck_path, sp, qname, workload, query_texts, fetch_boundary
             )
-            print(f"❌ {qname}: {detail}")
-            results[qnum] = {"status": "validation", "detail": detail}
-            continue
-        ordered = query_texts is not None and _has_top_level_order_by(
-            query_texts.get(qname, "")
-        )
-        order_keys = (
-            _TPCH_ORDER_KEYS.get(qname) if (ordered and workload is None) else None
-        )
-        if order_keys is not None:
-            mismatch = _validate_ordered_rows(
-                duck_rows, sir_rows, order_keys, VALIDATION_ABS_TOL
-            )
-        else:
-            if ordered:
-                # Non-TPC-H ORDER BY queries preserve emitted row order directly.
-                duck_cmp = duck_rows
-                sir_cmp = sir_rows
-            else:
-                duck_cmp = sorted(duck_rows, key=lambda x: str(x))
-                sir_cmp = sorted(sir_rows, key=lambda x: str(x))
-            mismatch = None
-            for i, (d, s) in enumerate(zip(duck_cmp, sir_cmp)):
-                if not _rows_match(d, s, VALIDATION_ABS_TOL):
-                    mismatch = (i, d, s)
-                    break
-        if mismatch is None:
-            mode_note = "order-preserving" if ordered else "unordered"
-            print(
-                f"✓ {qname}: within tolerance ({mode_note}, "
-                f"abs_tol={VALIDATION_ABS_TOL}, {len(duck_rows)} rows)"
-            )
+            if iteration_results is not None and it < len(iter_paths):
+                iteration_results[qnum, it] = status
+            if status != "success" and final_status == "success":
+                parent_name = os.path.basename(os.path.dirname(sp))
+                iter_tag = (
+                    f"[{parent_name}] " if parent_name.startswith("iter_") else ""
+                )
+                final_status = status
+                final_detail = f"{iter_tag}{detail}"
+            last_note = note
+        if final_status == "success":
+            suffix = f" ({len(iter_paths)} iterations)" if len(iter_paths) > 1 else ""
+            print(f"✓ {qname}: {last_note}{suffix}")
             results[qnum] = {"status": "success", "detail": None}
         else:
-            i, d, s = mismatch
-            order_note = " (ORDER BY order check)" if ordered else ""
-            detail = f"row {i} mismatch{order_note}: duckdb={d} sirius={s}"
-            print(f"❌ {qname}: row {i} mismatch{order_note}")
-            print(f"   duckdb: {d}")
-            print(f"   sirius: {s}")
-            results[qnum] = {"status": "validation", "detail": detail}
+            print(f"❌ {qname}: {final_detail}")
+            results[qnum] = {"status": final_status, "detail": final_detail}
 
     passed = sum(1 for v in results.values() if v["status"] == "success")
     failed = [query_name(q) for q, v in results.items() if v["status"] != "success"]
@@ -2732,7 +3166,8 @@ def parse_args():
             "copied. The requested --engine (must be 'gpu') still runs "
             "normally, and validation against the reused results runs "
             "automatically at the end (writing validation.csv), even "
-            "without --validation."
+            "without --validation. TPC-H with --uring-provider needs the "
+            "CPU reference.json or the run's metadata.json and queries/*.sql."
         ),
     )
     args = p.parse_args()
@@ -2745,27 +3180,144 @@ def parse_args():
     return args
 
 
-def _resolve_duckdb_results_dir(path, queries=None):
-    """Resolve --duckdb-results to a directory of q<N>/result.txt files."""
+def _result_digest(directory, q):
+    with (Path(directory) / query_name(q) / "result.txt").open("rb") as result:
+        return hashlib.file_digest(result, "sha256").hexdigest()
+
+
+def _write_tpch_reference(directory, queries, scale_factor, query_texts, identity):
+    """Keep provenance with the CPU rows when only duckdb/ is copied."""
+    manifest = {
+        "input_identity": identity,
+        "scale_factor": scale_factor,
+        "query_sha256": {
+            str(q): hashlib.sha256(query_texts[query_name(q)].encode()).hexdigest()
+            for q in queries
+        },
+        "result_sha256": {str(q): _result_digest(directory, q) for q in queries},
+    }
+    (Path(directory) / "reference.json").write_text(
+        json.dumps(manifest, indent=2) + "\n"
+    )
+
+
+def _resolve_duckdb_results_dir(
+    path,
+    queries=None,
+    scale_factor=None,
+    query_texts=None,
+    *,
+    strict=False,
+    identity=None,
+):
+    """Resolve --duckdb-results to a directory of q<N>/result.txt files and check integrity."""
     candidate = path
+    run_root = path
     if os.path.isdir(os.path.join(path, "duckdb")):
         candidate = os.path.join(path, "duckdb")
+    elif os.path.basename(os.path.normpath(path)) == "duckdb":
+        run_root = os.path.dirname(os.path.normpath(path))
     if not os.path.isdir(candidate):
         raise SystemExit(f"--duckdb-results directory not found: {candidate}")
-    count = sum(
-        1
-        for entry in os.listdir(candidate)
-        if (
-            entry in {query_name(q) for q in queries}
-            if queries is not None
-            else entry.startswith("q")
+    if queries is not None:
+        missing = [
+            query_name(q)
+            for q in queries
+            if not os.path.isfile(os.path.join(candidate, query_name(q), "result.txt"))
+        ]
+        if missing:
+            raise SystemExit(
+                f"--duckdb-results: missing result.txt for {len(missing)} selected query(ies) "
+                f"in {candidate}: {missing[:5]}"
+            )
+    else:
+        count = sum(
+            1
+            for entry in os.listdir(candidate)
+            if entry.startswith("q")
+            and os.path.isfile(os.path.join(candidate, entry, "result.txt"))
         )
-        and os.path.isfile(os.path.join(candidate, entry, "result.txt"))
-    )
-    if count == 0:
-        raise SystemExit(
-            f"--duckdb-results: no selected query results found in {candidate}"
-        )
+        if count == 0:
+            raise SystemExit(
+                f"--duckdb-results: no selected query results found in {candidate}"
+            )
+    meta_path = Path(run_root) / "metadata.json"
+    manifest_path = Path(candidate) / "reference.json"
+    ref_queries_dir = Path(run_root) / "queries"
+    if scale_factor is not None and query_texts is not None:
+        if strict and not (manifest_path.is_file() or meta_path.is_file()):
+            raise SystemExit(
+                "--duckdb-results: TPC-H provider comparisons require reference.json or metadata.json"
+            )
+        if not manifest_path.is_file() and not meta_path.is_file():
+            log(
+                "WARNING: legacy DuckDB reference has no scale factor or dataset provenance"
+            )
+    for metadata in (meta_path, manifest_path):
+        if scale_factor is None or not metadata.is_file():
+            continue
+        try:
+            with metadata.open() as f:
+                meta = json.load(f)
+            ref_sf = meta.get("scale_factor")
+            if strict and ref_sf is None:
+                raise SystemExit(
+                    f"--duckdb-results: missing scale factor in {metadata}"
+                )
+            if ref_sf is not None and float(ref_sf) != float(scale_factor):
+                raise SystemExit(
+                    f"--duckdb-results scale_factor mismatch: reference is SF{ref_sf}, "
+                    f"current run is SF{scale_factor} ({metadata})"
+                )
+            if (
+                strict
+                and ("input_identity" in meta or metadata == manifest_path)
+                and meta.get("input_identity") != identity
+            ):
+                raise SystemExit(
+                    f"--duckdb-results: input identity mismatch ({metadata})"
+                )
+            for q in queries or ():
+                if query_texts is not None and (
+                    "query_sha256" in meta or metadata == manifest_path
+                ):
+                    digest = hashlib.sha256(
+                        query_texts[query_name(q)].encode()
+                    ).hexdigest()
+                    if meta.get("query_sha256", {}).get(str(q)) != digest:
+                        raise SystemExit(
+                            f"--duckdb-results: SQL mismatch for {query_name(q)} ({metadata})"
+                        )
+                if "result_sha256" in meta or metadata == manifest_path:
+                    if meta.get("result_sha256", {}).get(str(q)) != _result_digest(
+                        candidate, q
+                    ):
+                        raise SystemExit(
+                            f"--duckdb-results: result digest mismatch for {query_name(q)}"
+                        )
+        except Exception as exc:
+            raise SystemExit(
+                f"--duckdb-results: failed to read {metadata}: {exc}"
+            ) from exc
+    if queries is not None and query_texts is not None:
+        for q in queries:
+            qname = query_name(q)
+            ref_sql_path = ref_queries_dir / f"{qname}.sql"
+            if strict and not manifest_path.is_file() and not ref_sql_path.is_file():
+                raise SystemExit(
+                    f"--duckdb-results: missing SQL for {qname} ({ref_sql_path})"
+                )
+            if ref_sql_path.is_file():
+                with open(ref_sql_path) as f:
+                    ref_sql = f.read().strip().rstrip(";")
+                cur_sql = query_texts[qname].strip().rstrip(";")
+                if not strict:
+                    ref_sql, cur_sql = map(_norm_sql_for_log, (ref_sql, cur_sql))
+                if ref_sql != cur_sql:
+                    raise SystemExit(
+                        f"--duckdb-results SQL mismatch for {qname}: reference SQL in "
+                        f"{ref_sql_path} differs from current run SQL (check --scale-factor / Q11 fraction)"
+                    )
     return candidate
 
 
@@ -2790,7 +3342,11 @@ def _main(args, workload=None):
         )
         return
 
-    from concurrent_benchmark import check_arguments, uses_concurrent_runner
+    from concurrent_benchmark import (
+        check_arguments,
+        input_identity,
+        uses_concurrent_runner,
+    )
 
     check_arguments(args)
     if workload is None and args.scale_factor is None:
@@ -2848,6 +3404,10 @@ def _main(args, workload=None):
             f"or an s3:// prefix; got {source!r}"
         )
     queries = workload.queries if workload else parse_query_spec(args.queries)
+    if args.iterations < 1 or not queries or len(set(queries)) != len(queries):
+        raise SystemExit(
+            "Select at least one distinct query and a positive iteration count"
+        )
     engine_modes = resolve_engine_modes(args.engine)
     output_root = args.output or DEFAULT_OUTPUT_ROOT
     os.environ["TPCH_RESULT_FORMAT"] = args.result_format
@@ -2861,13 +3421,21 @@ def _main(args, workload=None):
         raise SystemExit("--pin is Sirius-only; cannot be combined with --engine cpu")
 
     duckdb_results_dir = None
+    provider_comparison = workload is None and args.uring_provider is not None
     if args.duckdb_results:
         if args.engine != "gpu":
             raise SystemExit(
                 "--duckdb-results reuses DuckDB results in place of running them; "
                 "--engine must be 'gpu' (got: " + args.engine + ")"
             )
-        duckdb_results_dir = _resolve_duckdb_results_dir(args.duckdb_results, queries)
+        duckdb_results_dir = _resolve_duckdb_results_dir(
+            args.duckdb_results,
+            queries,
+            scale_factor=scale_factor,
+            query_texts=query_texts,
+            strict=provider_comparison,
+            identity=input_identity(args) if provider_comparison else None,
+        )
 
     # Plan files apply at pin time, so they need pinned input, and a directory
     # naming no TPC-H table would change nothing.
@@ -2962,10 +3530,13 @@ def _main(args, workload=None):
             "summary": f"mode={args.mode}: {mode_props['summary']}",
         }
     cache_overrides = {} if uses_precmd else cache_overrides_for(args.profile, args.pin)
+    uring_overrides = (
+        {"provider": args.uring_provider} if args.uring_provider is not None else {}
+    )
     if not uses_precmd:
         label = args.mode or args.profile or "(unset)"
         log(f"Profile:       {label} — {profile['summary']}")
-        if cache_overrides:
+        if cache_overrides or uring_overrides:
             log("Checking profile sanity")
             check_profile_sanity(
                 args.profile,
@@ -2974,6 +3545,7 @@ def _main(args, workload=None):
                 args.engine,
                 args.pin,
                 source,
+                uring_overrides=uring_overrides,
             )
 
     if args.pin != "none":
@@ -3003,6 +3575,7 @@ def _main(args, workload=None):
         concurrency=args.concurrency,
         concurrency_mode=args.concurrency_mode,
         benchmark=args.benchmark,
+        uring_provider=args.uring_provider,
     )
     if workload is not None:
         log(f"Preparing {args.benchmark} inputs outside query timing")
@@ -3022,8 +3595,7 @@ def _main(args, workload=None):
                 "timing": (
                     "query_and_export" if args.result_format == "parquet" else "query"
                 ),
-                "gpu_fallback_allowed": workload is None
-                and args.result_format != "parquet",
+                "gpu_fallback_allowed": False,
                 "validation_scope": (
                     "count and scalar sums; nested outputs excluded"
                     if args.result_format == "fingerprint"
@@ -3035,9 +3607,6 @@ def _main(args, workload=None):
         )
 
     # Set before any connection opens: Sirius reads SIRIUS_CONFIG_FILE at LOAD.
-    uring_overrides = (
-        {"provider": args.uring_provider} if args.uring_provider is not None else {}
-    )
     if not cache_overrides and not uring_overrides:
         if config_path:
             os.environ["SIRIUS_CONFIG_FILE"] = config_path
@@ -3153,6 +3722,7 @@ def _main(args, workload=None):
     # split_sirius_log post-processes the combined daily-sink log produced by
     # the long-running Python connection. External runners already isolate each
     # query under <bench>/sirius/q<N>/log_dir/.
+    logged_queries = None
     if not uses_precmd and any(use_gpu for _, use_gpu in engine_modes):
         logged_queries = dict(query_texts)
         if workload is not None:
@@ -3178,13 +3748,6 @@ def _main(args, workload=None):
         split_sirius_log(
             log_dir, benchmark_dir, queries, args.iterations, logged_queries
         )
-        if not args.keep_going:
-            audit_sirius_logs(
-                log_dir,
-                benchmark_dir,
-                expected_runs=len(queries) * args.iterations,
-                expected_provider=args.uring_provider,
-            )
 
     if do_validate:
         log("Starting validation")
@@ -3203,13 +3766,38 @@ def _main(args, workload=None):
                 except Exception as exc:
                     results[qnum] = {"status": "validation", "detail": str(exc)}
         else:
+
+            def fetch_boundary(sql, params):
+                with open_connection(
+                    source,
+                    gpu_execution=False,
+                    data_source=args.data_source,
+                    s3_input=s3_input,
+                ) as cpu:
+                    return cpu.execute(sql, params).fetchall()
+
+            statuses = {}
             results = validate(
                 os.path.join(benchmark_dir, "sirius"),
                 duckdb_dir_for_validation,
                 queries,
                 query_texts=query_texts,
+                iterations=args.iterations,
+                fetch_boundary=fetch_boundary,
+                iteration_results=statuses,
                 **({"workload": workload} if workload else {}),
             )
+            if workload is None:
+                with (Path(benchmark_dir) / "csv" / "validation_iterations.csv").open(
+                    "w", newline=""
+                ) as f:
+                    writer_it = csv.writer(f)
+                    writer_it.writerow(["query", "iteration", "status"])
+                    for q in queries:
+                        for it in range(args.iterations):
+                            writer_it.writerow(
+                                [query_name(q), it, statuses.get((q, it), "error")]
+                            )
         validation_csv = os.path.join(benchmark_dir, "validation.csv")
         with open(validation_csv, "w", newline="") as f:
             csv_writer = csv.writer(f)
@@ -3225,14 +3813,63 @@ def _main(args, workload=None):
     print_runtime_summary(runtime_csv)
     log(f"Wrote {write_comparison(benchmark_dir)}")
     failures = getattr(writer, "failures", 0)
+    if not uses_precmd and any(use_gpu for _, use_gpu in engine_modes):
+        effective_provider = _resolve_effective_provider(
+            args.uring_provider, benchmark_dir, config_path
+        )
+        # scale_bench graph workloads (bfs/pagerank) invoke gpu_execution(...) CTAS
+        # rather than transparent PhysicalSiriusExecution; --result-format parquet
+        # wraps each SELECT in COPY (...) TO ... so raw SELECT SQL does not match
+        # QueryBegin verbatim.
+        transparent_queries = [
+            q
+            for q in queries
+            if not (workload is not None and query_name(q) in ("bfs", "pagerank"))
+        ]
+        if transparent_queries:
+            audit_sirius_logs(
+                log_dir,
+                benchmark_dir,
+                expected_runs=len(transparent_queries) * args.iterations,
+                expected_provider=effective_provider,
+                queries=transparent_queries,
+                query_texts=(
+                    None if args.result_format == "parquet" else logged_queries
+                ),
+                require_backend_bytes=(
+                    args.pin == "none"
+                    and args.data_source == "parquet"
+                    and not is_s3_input(source)
+                ),
+                allow_shortfall=(failures > 0),
+            )
     if failures:
         raise SystemExit(
             f"{failures} query run(s) failed under --keep-going; see error.txt "
             f"under {benchmark_dir}"
         )
+    if not uses_precmd and not uses_concurrent_runner(args):
+        verify_runtime_completeness(
+            runtime_csv,
+            [name for name, _ in engine_modes],
+            queries,
+            args.iterations,
+        )
     if do_validate and any(r["status"] != "success" for r in results.values()):
         raise SystemExit(
             f"{args.benchmark} validation failed; inspect {validation_csv}"
+        )
+    if (
+        workload is None
+        and args.result_format == "rows"
+        and args.engine in ("cpu", "both")
+    ):
+        _write_tpch_reference(
+            Path(benchmark_dir) / "duckdb",
+            queries,
+            scale_factor,
+            query_texts,
+            input_identity(args),
         )
 
 

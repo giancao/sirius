@@ -84,10 +84,27 @@ sirius_third_party_component(
   HOMEPAGE
   "https://github.com/boostorg/beast"
   FILES
-  "${PROJECT_SOURCE_DIR}/cucascade/src/io/rest/http/LICENSE_1_0.txt"
+  "${SIRIUS_CUCASCADE_SOURCE_DIR}/src/io/rest/http/LICENSE_1_0.txt"
   NOTE
   "Portions of cuCascade's HTTP parser derive from Boost.Beast. Copyright (c) 2016-2019 Vinnie Falco."
 )
+if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS)
+  get_filename_component(kvikio_root "${CUCASCADE_KVIKIO_SOURCE_DIR}/.."
+                         REALPATH)
+  sirius_git_revision(kvikio_revision "${kvikio_root}")
+  sirius_third_party_component(
+    "${SIRIUS_THIRD_PARTY_BINARY_DIR}/kvikio"
+    NAME
+    "KvikIO (vendored by cuCascade)"
+    VERSION
+    "${kvikio_revision}"
+    LICENSE
+    "Apache-2.0"
+    HOMEPAGE
+    "https://github.com/rapidsai/kvikio"
+    FILES
+    "${kvikio_root}/LICENSE")
+endif()
 
 get_property(onpair_cpp_source_dir GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_SOURCE_DIR)
 get_property(onpair_cpp_ref GLOBAL PROPERTY SIRIUS_ONPAIR_CPP_REF)

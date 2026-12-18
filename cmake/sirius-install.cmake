@@ -60,6 +60,13 @@ if(SIRIUS_BUILD_STATIC)
             cucascade_topology_discovery_static
     EXPORT sirius-static-targets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT sirius_library)
+  if(CUCASCADE_ENABLE_KVIKIO_LOCAL_READS AND CUCASCADE_KVIKIO_ARCHIVE)
+    install(
+      FILES "${CUCASCADE_KVIKIO_ARCHIVE}"
+      DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+      RENAME libcucascade_kvikio.a
+      COMPONENT sirius_library)
+  endif()
   set(sirius_install_component "${CMAKE_INSTALL_DEFAULT_COMPONENT_NAME}")
   set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME sirius_library)
   corrosion_install(

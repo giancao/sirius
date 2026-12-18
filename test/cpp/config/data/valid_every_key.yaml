@@ -40,7 +40,7 @@ sirius:
       max_readahead_scans: 5
       readahead_strategy: opportunistic
       uring:
-        provider: kvikio
+        provider: native
         n_max_concurrent_scans: 7
         slices_per_pass: 8
         range_batch_slices: 4

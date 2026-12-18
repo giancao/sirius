@@ -29,6 +29,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cucascade/exec/thread_util.hpp>
+#include <cucascade/io/datasource_factory.hpp>
 #include <cucascade/io/rest/config.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/tls/config.hpp>
@@ -551,7 +552,19 @@ try {
   named.rest                  = sm.rest_n_reactors.user_defined();
 
   sm_cfg.local_read_provider = sm.uring.provider.get();
-  auto& uring                = sm_cfg.uring;
+  if (sm_cfg.local_read_provider == cucascade::io::local_read_provider_type::kvikio) {
+    if (sm_cfg.backend != scan_manager::io_backend::native) {
+      throw configuration_input_error(
+        "'sirius.executor.scan_manager.uring.provider': 'kvikio' requires "
+        "'sirius.executor.scan_manager.backend' to be 'native'");
+    }
+    if (!cucascade::io::kvikio_local_reads_available()) {
+      throw configuration_input_error(
+        "'sirius.executor.scan_manager.uring.provider': 'kvikio' requested, but cuCascade was "
+        "built with CUCASCADE_ENABLE_KVIKIO_LOCAL_READS=OFF");
+    }
+  }
+  auto& uring = sm_cfg.uring;
   if (auto const* scans = sm.uring.n_max_concurrent_scans.get_if()) {
     uring.n_max_concurrent_scans          = *scans;
     uring.n_max_concurrent_scans_explicit = true;
@@ -778,10 +791,10 @@ try {
     cfg.block_size                 = space.block_size.get().count();
     cfg.pool_size                  = space.pool_size.get();
     cfg.initial_number_pools       = space.initial_number_pools.get();
-    if (sm_cfg.backend == scan_manager::io_backend::native &&
-        sm_cfg.local_read_provider == cucascade::io::local_read_provider_type::kvikio) {
-      cfg.make_portable = true;
-    }
+    // Enable portable pinned host memory symmetrically for both native and kvikio
+    // local providers (R08/R09): KvikIO validates CU_MEMHOSTREGISTER_PORTABLE on
+    // external staging pages, and symmetric allocation ensures fair single-GPU A/B.
+    if (sm_cfg.backend == scan_manager::io_backend::native) { cfg.make_portable = true; }
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   for (auto const& space : user.space.disk) {
@@ -1054,11 +1067,9 @@ try {
     host_cfg.setup_configurator(builder);
     disk_cfg.setup_configurator(builder);
     // KvikIO's external HOST staging pool validates CU_MEMHOSTREGISTER_PORTABLE on every
-    // page (R09). Enable portable pinned host memory even on single-GPU hosts whenever
-    // uring.provider is set to kvikio.
-    if (settings._scan_manager_config.backend == scan_manager::io_backend::native &&
-        settings._scan_manager_config.local_read_provider ==
-          cucascade::io::local_read_provider_type::kvikio) {
+    // page (R09). Enable portable pinned host memory symmetrically on single-GPU hosts
+    // for both native and kvikio local providers to preserve A/B parity (R08).
+    if (settings._scan_manager_config.backend == scan_manager::io_backend::native) {
       builder.set_host_portability(true);
     }
     if (auto bytes = std::get_if<std::uint64_t>(&gpu_cfg.usage_limit)) {

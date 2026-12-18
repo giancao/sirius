@@ -1515,13 +1515,15 @@ sirius_scan_manager::sirius_scan_manager(
       _io_ctx = make_default_ioctx(cucascade::io::io_context_type::uring);
       if (_config.local_read_provider == cucascade::io::local_read_provider_type::kvikio) {
         SIRIUS_LOG_INFO(
-          "[sirius_scan_manager] default io context: uring provider=kvikio read_reactors={} "
+          "[sirius_scan_manager] default io context: uring provider=kvikio "
+          "requested_read_reactors={} "
           "host_staging_bytes={}",
           _config.uring_n_reactors,
           _io_ctx->host_staging_bytes());
       } else {
         SIRIUS_LOG_INFO(
-          "[sirius_scan_manager] default io context: uring provider=native read_reactors={} "
+          "[sirius_scan_manager] default io context: uring provider=native "
+          "requested_read_reactors={} "
           "slices_per_pass={} range_batch_slices={}",
           _config.uring_n_reactors,
           _config.uring.slices_per_pass,
@@ -1601,11 +1603,16 @@ sirius_scan_manager::~sirius_scan_manager()
     try {
       auto const role = _io_ctx->attribution_role();
       auto const snap = _io_ctx->attribution_snapshot();
+      auto const spill =
+        cucascade::io::global_attribution_snapshot(cucascade::io::io_attribution_role::disk_spill) -
+        _spill_start;
       SIRIUS_LOG_INFO(
         "[io_attribution] session_total role={} scan_backend_bytes={} demand_host_bytes={} "
         "prefetch_bytes={} demand_device_bytes={} dual_target_bytes={} cache_hit_bytes={} "
-        "host_read_io_calls={} dual_target_merged_slices={} dual_target_strict_subrange_slices={} "
-        "error_count={}",
+        "host_read_io_calls={} host_read_io_bytes={} host_read_io_ns={} "
+        "dual_target_merged_slices={} dual_target_strict_subrange_slices={} error_count={} "
+        "canceled_count={} disk_spill_read_bytes={} disk_spill_write_bytes={} "
+        "disk_spill_error_count={} disk_spill_canceled_count={}",
         cucascade::io::to_string(role),
         snap.scan_backend_bytes(),
         snap.demand_host_bytes,
@@ -1614,9 +1621,16 @@ sirius_scan_manager::~sirius_scan_manager()
         snap.dual_target_bytes,
         snap.cache_hit_bytes,
         snap.host_read_io_calls,
+        snap.host_read_io_bytes,
+        snap.host_read_io_ns,
         snap.dual_target_merged_slices,
         snap.dual_target_strict_subrange_slices,
-        snap.error_count);
+        snap.error_count,
+        snap.canceled_count,
+        spill.disk_spill_read_bytes,
+        spill.disk_spill_write_bytes,
+        spill.error_count,
+        spill.canceled_count);
       sirius::log::get_sink()->flush();
     } catch (...) {
       // Diagnostics must not prevent shutdown during exception unwinding.

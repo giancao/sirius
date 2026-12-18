@@ -394,7 +394,7 @@ std::unique_ptr<cucascade::idata_representation> decompress_disk_to_gpu(
   std::vector<std::uint8_t> header(rep.header_bytes());
   // Cache-unaware primitives: spill files must not populate or be served by a scan cache.
   compression::detail::check_spill_bytes(
-    ctx->host_read_io(*object, 0, header.size(), header.data()), header.size());
+    ctx->host_read_uncached(*object, 0, header.size(), header.data()), header.size());
   // Every fetch drains before reconstruction can release its destination buffer, including
   // failures. Retain the context and the one opened object throughout all decode callbacks.
   simpatico::payload_fetch_fn fetch =

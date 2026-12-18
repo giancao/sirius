@@ -1299,6 +1299,9 @@ class sirius_scan_manager {
   // Threads start only when an attempt first admits native readers.
   native_reader_executor _native_readers;
   coordinator_pool _coordinators;
+  // Spill counters are process-wide and survive consecutive database sessions.
+  cucascade::io::io_attribution_snapshot const _spill_start =
+    cucascade::io::global_attribution_snapshot(cucascade::io::io_attribution_role::disk_spill);
   std::shared_ptr<cucascade::io::ioctx> _io_ctx;
   /// Asks for the bulk Parquet read route on `_io_ctx` when it is the cuFile context and
   /// `cufile_bulk_read` resolves to on (see sirius::io::prefers_bulk_read).  Declared after

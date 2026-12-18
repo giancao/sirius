@@ -476,7 +476,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(sm.readahead_strategy == sirius::scan_manager::prefetch_strategy::opportunistic);
   CHECK(sm.cufile_bulk_read == sirius::scan_manager::cufile_bulk_read_mode::off);
 
-  CHECK(sm.local_read_provider == cucascade::io::local_read_provider_type::kvikio);
+  CHECK(sm.local_read_provider == cucascade::io::local_read_provider_type::native);
   CHECK(sm.uring.n_max_concurrent_scans == 7);
   CHECK(sm.uring.n_max_concurrent_scans_explicit);
   CHECK(sm.uring.slices_per_pass == 8);
